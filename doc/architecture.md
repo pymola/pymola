@@ -712,7 +712,8 @@ Not implemented:
 ## TODO / WIP / Stubs
 
 - Partial-class rejection: as a component type (MLS 4.4.2) and in global name lookup
-  (MLS 5.3.3) - `partial` is currently never enforced at instantiation
+  (MLS 5.3.3) - `partial` is enforced only for a component of the predefined
+  `ExternalObject` class
 - `_evaluate_conditional_declarations` (MLS 5.6.2 step 1.2)
 - `_process_transitions` (MLS 5.6.2 step 3)
 - `_check_all_references_valid` (MLS 5.6.2 step 1.9)

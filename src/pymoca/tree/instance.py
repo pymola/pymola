@@ -178,6 +178,10 @@ class InstanceTree(ast.Tree):
         # module load would create a cycle.
         from ._instantiation import _instantiate_class
 
+        # A user class named ExternalObject shadows the predefined one (MLS 4.9)
+        user = self.ast_ref.classes.get("ExternalObject")
+        if user is not None and not isinstance(user, ast.ExternalObjectClass):
+            del self.classes["ExternalObject"]
         builtin_instances = OrderedDict()
         for name, class_ in self.classes.items():
             builtin_instances[name] = _instantiate_class(class_, ast.ClassModification(), self)

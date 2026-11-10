@@ -212,9 +212,9 @@ def _flatten_instance(
         if symbol.type.name in InstanceTree.BUILTIN_TYPES:
             flat_symbol.name = flat_name
             flat_class.symbols[flat_name] = flat_symbol
-        elif isinstance(flat_symbol.type, InstanceClass) and ast.is_enumeration(flat_symbol.type):
-            # Enumeration-typed symbols are simple leaf types (MLS 4.8.5), treated
-            # symmetrically with builtin types: place directly in the flat namespace.
+        elif isinstance(flat_symbol.type, InstanceClass) and _is_simple_class(flat_symbol.type):
+            # Enumeration and external object symbols are simple leaf types (MLS 5.6.2),
+            # treated symmetrically with builtin types: place directly in the flat namespace.
             flat_symbol.name = flat_name
             flat_class.symbols[flat_name] = flat_symbol
         elif not isinstance(flat_symbol.type, InstanceClass):
@@ -223,9 +223,9 @@ def _flatten_instance(
             resolved = _resolve_name(flat_symbol.type, instance, ctx)
             is_class = isinstance(resolved, InstanceClass)
             flat_symbol.type = resolved if is_class else resolved.parent  # type: ignore[assignment]
-            # If the resolved type is an enumeration, add the symbol here now that
+            # If the resolved type is a simple class, add the symbol here now that
             # the type is known (covers the ComponentRef → InstanceClass resolution path).
-            if ast.is_enumeration(flat_symbol.type) and flat_name not in flat_class.symbols:
+            if _is_simple_class(flat_symbol.type) and flat_name not in flat_class.symbols:
                 flat_symbol.name = flat_name
                 flat_class.symbols[flat_name] = flat_symbol
 
@@ -237,9 +237,11 @@ def _flatten_instance(
 
         # 1.4 Resolve modifications of value attributes of simple types and records
         # 1.5 Resolve modifications of other attributes of simple types
+        if isinstance(flat_symbol.type, InstanceClass):
+            _check_component_type(flat_symbol.type)
         if (
             flat_symbol.type.name in InstanceTree.BUILTIN_TYPES
-            or ast.is_enumeration(flat_symbol.type)
+            or _is_simple_class(flat_symbol.type)
             or "record" in flat_symbol.prefixes
         ):
             _resolve_modifications(flat_symbol, ctx)
@@ -306,6 +308,28 @@ def _flatten_instance(
     _collect_and_resolve_equations(instance, prefix, ctx)
 
     # Steps 1.9, 2, and 3 are done outside the recursion in the caller
+
+
+def _is_simple_class(cls) -> bool:
+    """Return True for enumeration and external object classes (simple types, MLS 5.6.2)."""
+    return ast.is_enumeration(cls) or ast.is_external_object(cls)
+
+
+def _check_component_type(cls: InstanceClass) -> None:
+    """Reject ExternalObject itself and misused external object classes as a type (MLS 12.9.7)."""
+    ref = cls.ast_ref if isinstance(cls.ast_ref, ast.Class) else cls
+    if isinstance(ref, ast.ExternalObjectClass):
+        raise ModelicaSemanticError("Partial class ExternalObject cannot be a component type")
+    for ext in cls.extends:
+        if isinstance(ext, InstanceClass) and ast.is_external_object(ext):
+            base = cast(ast.Class, ext.ast_ref).full_name
+            raise ModelicaSemanticError(
+                f"Class {cls.full_name} must not extend external object class {base}"
+            )
+    if ast.is_external_object(cls) and ref.type != "class":
+        raise ModelicaSemanticError(
+            f"External object class {cls.full_name} must be a class, not a {ref.type}"
+        )
 
 
 def _apply_outer_variability(sym: InstanceSymbol, outer: str) -> None:
@@ -378,8 +402,8 @@ def _resolve_modifications(
     if isinstance(symbol.type, ast.ComponentRef):
         # type class, modifications at this level
         modification_environment = symbol.modification_environment  # type: ignore[union-attr]
-    elif ast.is_enumeration(symbol.type):
-        # Enum types have no value-attribute modifications to inherit from the type class
+    elif _is_simple_class(symbol.type):
+        # No value-attribute modifications to inherit from the type class
         modification_environment = symbol.modification_environment  # type: ignore[union-attr]
     else:
         assert symbol.type.name is not None
@@ -818,6 +842,29 @@ class _EquationRefResolver(TreeListener):
             self.cutoff_depth = sys.maxsize
 
 
+def _partial_instance(cls: ast.Class, scope: InstanceClass) -> InstanceClass:
+    """Return *cls*, instantiated in *scope* unless it is at least partially instantiated."""
+    if isinstance(cls, InstanceClass) and cls.instantiation_state >= InstantiationState.PARTIAL:
+        return cls
+    return cast(InstanceClass, _instantiate_element(cls, scope, ast.ClassModification()))
+
+
+def _external_object_constructor(cls: ast.Class) -> ast.Class | None:
+    """Return the constructor function if *cls* is an external object class (MLS 12.9.7)."""
+    cls = _partial_instance(cls, cls.parent)  # type: ignore[arg-type]
+    if not ast.is_external_object(cls):
+        return None
+    return _external_object_function(cls, "constructor")
+
+
+def _external_object_function(cls: InstanceClass, name: str) -> ast.Class:
+    """Return the constructor or destructor of external object class *cls* (MLS 12.9.7)."""
+    func = cls.classes.get(name)
+    if func is None:
+        raise ModelicaSemanticError(f"External object class {cls.full_name} has no {name}")
+    return func
+
+
 class _FunctionCallResolver(TreeListener):
     """Discover function calls in equations/statements, resolve to fully-scoped names."""
 
@@ -835,6 +882,12 @@ class _FunctionCallResolver(TreeListener):
             return
         if found is None or not isinstance(found, ast.Class):
             return  # built-in function (sin, cos, etc.) or symbol
+        if found.type == "class":
+            found = _external_object_constructor(found) or found
+        elif found.name in ("constructor", "destructor") and ast.is_external_object(found.parent):
+            raise ModelicaSemanticError(
+                f"External object function {found.full_name} must not be called explicitly"
+            )
         full_name = found.full_name
         tree.operator = full_name
         self.functions[full_name] = found
@@ -1494,8 +1547,8 @@ def _generate_value_equations(flat_class: InstanceClass) -> None:
     For each non-parameter/non-constant flat symbol with a resolved .value,
     emit an equation  sym = value  and clear sym.value to the sentinel.
 
-    Parameters and constants retain their .value as a declaration binding
-    (used by backends as the constant/parameter value).
+    Parameters, constants and external objects retain their .value as a declaration
+    binding (used by backends as the constant/parameter value or constructor call).
 
     ComponentRef operands that remain in source scope (when expression
     evaluation failed) are flattened to dot-separated names by
@@ -1507,7 +1560,7 @@ def _generate_value_equations(flat_class: InstanceClass) -> None:
         value = sym.value
         if value is None or (isinstance(value, ast.Primary) and value.value is None):
             continue
-        if _NON_EQUATION_PREFIXES & set(sym.prefixes):
+        if _NON_EQUATION_PREFIXES & set(sym.prefixes) or ast.is_external_object(sym.type):
             continue
 
         rhs = copy.deepcopy(_to_ast_value(value))

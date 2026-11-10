@@ -25,6 +25,7 @@ _PREDEFINED_NAMES = (
     frozenset(ast.Tree.BUILTIN_TYPES)
     | frozenset(ast.Tree.BUILTIN_ENUM_TYPES)
     | ast.Tree.BUILTIN_OPAQUE_TYPES
+    | {"ExternalObject"}
 )
 
 

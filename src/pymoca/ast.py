@@ -567,6 +567,15 @@ def is_enumeration(obj: Any) -> bool:
     return getattr(obj, "enumeration", False)
 
 
+def is_external_object(obj: Any) -> bool:
+    """Return True if *obj* is an instantiated class extending ExternalObject (MLS 12.9.7)."""
+    for ext in getattr(obj, "extends", ()):
+        ref = getattr(ext, "ast_ref", None)
+        if isinstance(ref, ExternalObjectClass):
+            return True
+    return False
+
+
 def count_dimensions(subscripts: list[list]) -> int:
     """Return the number of array dimensions in subscript lists such as Symbol.dimensions."""
     return sum(
@@ -814,7 +823,8 @@ class Class(Node):
         if self.resource_dir is None:
             self.resource_dir = other.resource_dir
         for class_name in other.classes.keys():
-            if class_name in self.classes.keys():
+            existing = self.classes.get(class_name)
+            if existing is not None and not isinstance(existing, ExternalObjectClass):
                 self.classes[class_name]._extend(other.classes[class_name])
             else:
                 self.classes[class_name] = other.classes[class_name]
@@ -946,6 +956,10 @@ def element_full_reference(element: Class | Symbol) -> ComponentRef:
     return ComponentRef.from_tuple(name_tuple) if name_tuple else ComponentRef()
 
 
+class ExternalObjectClass(Class):
+    """The predefined partial class ExternalObject, which a user class of that name shadows."""
+
+
 class Tree(Class):
     """
     The root class of the class tree
@@ -1032,6 +1046,10 @@ class Tree(Class):
         for name in self.BUILTIN_OPAQUE_TYPES:
             type_class = Class(name=name, type="type", parent=self)
             self.classes[name] = type_class
+        # Predefined partial base class of external objects (MLS 12.9.7)
+        self.classes["ExternalObject"] = ExternalObjectClass(
+            name="ExternalObject", type="class", partial=True, parent=self
+        )
 
     def extend(self, other: Tree) -> None:
         self._extend(other)
