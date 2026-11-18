@@ -1323,6 +1323,71 @@ def test_multiple_extends_array_dim():
     assert isinstance(dim, ast.Primary) and dim.value == 2
 
 
+def test_element_inherited_twice_keeps_prefixes_and_dims():
+    """An element inherited through two extends paths keeps its prefixes and dimensions."""
+    flat = _flatten_inline(
+        """
+    type MassFlowRate = Real;
+    connector Port
+        flow MassFlowRate m_flow;
+        MassFlowRate v[3];
+    end Port;
+    model Two
+        Port ports[2];
+        parameter MassFlowRate q[2] = {1, 2};
+    end Two;
+    model A extends Two; end A;
+    model B extends Two; end B;
+    model Pipe extends A; extends B; end Pipe;
+    model M Pipe p; end M;""",
+        "M",
+    )
+
+    def dims(name):
+        return [[i.value for i in d] for d in flat.symbols[name].dimensions]
+
+    assert flat.symbols["p.ports.m_flow"].prefixes == ["flow"]
+    assert flat.symbols["p.q"].prefixes == ["parameter"]
+    assert dims("p.ports.m_flow") == [[None], [2], [None]]
+    assert dims("p.ports.v") == [[None], [2], [3]]
+    assert dims("p.q") == [[None], [2]]
+
+
+def test_components_inherited_thrice_get_dims_once():
+    """Sibling components inherited through three extends paths get each enclosing dim once."""
+    flat = _flatten_inline(
+        """
+    type E = enumeration(a, b);
+    connector Port
+        flow Real m_flow;
+        E e;
+    end Port;
+    model Two
+        Port a;
+        Port b[2];
+    end Two;
+    model A extends Two; end A;
+    model B extends Two; end B;
+    model C extends Two; end C;
+    model Pipe extends A; extends B; extends C; end Pipe;
+    model M Pipe p[3]; Pipe s; end M;""",
+        "M",
+    )
+
+    def dims(name):
+        return [[i.value for i in d] for d in flat.symbols[name].dimensions]
+
+    assert dims("p.a.m_flow") == [[3], [None], [None]]
+    assert dims("p.a.e") == [[3], [None], [None]]
+    assert dims("p.b.m_flow") == [[3], [2], [None]]
+    assert dims("p.b.e") == [[3], [2], [None]]
+    assert dims("s.a.m_flow") == [[None], [None], [None]]
+    assert dims("s.b.e") == [[None], [2], [None]]
+    assert flat.symbols["p.a.m_flow"].prefixes == ["flow"]
+    assert flat.symbols["p.b.m_flow"].prefixes == ["flow"]
+    assert flat.symbols["s.b.m_flow"].prefixes == ["flow"]
+
+
 def test_redeclare_inherits_modification():
     """Redeclared replaceable whose subtype extends the original must accept
     the original modifier (e.g. 'final m=m').
