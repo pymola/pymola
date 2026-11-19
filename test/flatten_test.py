@@ -18,6 +18,7 @@ from conftest_parse import (
 from pymoca import ast
 from pymoca import parser
 from pymoca import tree
+from pymoca.tree._connection_sets import part_subscripts
 
 import pytest
 
@@ -792,14 +793,15 @@ def test_connect_inherited_component_flow_sign():
     connector C  Real e; flow Real f;  end C;
     model Inner1  C c;  equation  c.e = 1;  end Inner1;
     model Base0  Inner1 s;  end Base0;
-    model Base  extends Base0;  C p;  equation  connect(s.c, p);  end Base;
+    model Base  extends Base0;  C p, q;  equation  connect(s.c, p);  connect(s.c, q);  end Base;
     """
     flat = _flatten_inline(txt, "Base")
-    flow = [eq for eq in flat.equations if _is_flow_sum_equation(eq, {"s.c.f", "p.f"})]
-    assert len(flow) == 1, "Expected exactly one flow sum equation for s.c.f and p.f"
+    names = {"s.c.f", "p.f", "q.f"}
+    flow = [eq for eq in flat.equations if _is_flow_sum_equation(eq, names)]
+    assert len(flow) == 1, "Expected exactly one flow sum equation for s.c.f, p.f and q.f"
     positive, negated = _flow_sum_signs(flow[0].left)
     assert positive == {"s.c.f"}
-    assert negated == {"p.f"}
+    assert negated == {"p.f", "q.f"}
 
 
 def test_connect_subconnector_of_outside_connector_flow_sign():
@@ -823,11 +825,89 @@ def test_connect_subconnector_of_outside_connector_flow_sign():
     assert negated == {"op.pin.i"}
 
 
+def test_connection_sets_of_overlapping_connector_slices():
+    """A connector in two connected slices of a nested connector array joins both sets."""
+    flat = _flatten_inline(
+        """
+    connector Pin
+        Real v;
+        flow Real i;
+    end Pin;
+    model Sub
+        Pin pins[2];
+    end Sub;
+    model Duo
+        Pin c[2];
+    end Duo;
+    model M
+        Sub s[2];
+        Duo d, e;
+    equation
+        connect(d.c, s[1].pins);
+        connect(e.c, s.pins[1]);
+    end M;""",
+        "M",
+    )
+    members = sorted(
+        sorted((ref.name, part_subscripts(ref)) for ref in _sum_operands(eq.left))
+        for eq in flat.equations
+        if isinstance(eq, ast.Equation)
+        and isinstance(eq.left, ast.Expression)
+        and eq.left.operator == "+"
+    )
+    assert members == [
+        [("d.c.i", ((), (1,), ())), ("e.c.i", ((), (1,), ())), ("s.pins.i", ((1,), (1,), ()))],
+        [("d.c.i", ((), (2,), ())), ("s.pins.i", ((1,), (2,), ()))],
+        [("e.c.i", ((), (2,), ())), ("s.pins.i", ((2,), (1,), ()))],
+    ]
+
+
+def test_connection_sets_of_overlapping_connector_slices_quoted():
+    """Quoted names with dots are single name parts in connection sets (MLS 2.3.1)."""
+    flat = _flatten_inline(
+        """
+    connector 'P.in'
+        Real v;
+        flow Real 'i.x';
+    end 'P.in';
+    model Sub
+        'P.in' 'pi.ns'[2];
+    end Sub;
+    model Duo
+        'P.in' 'c.c'[2];
+    end Duo;
+    model M
+        Sub 's.s'[2];
+        Duo 'd.d';
+    equation
+        connect('d.d'.'c.c', 's.s'[1].'pi.ns');
+    end M;""",
+        "M",
+    )
+    members = sorted(
+        sorted((ref.name, part_subscripts(ref)) for ref in _sum_operands(eq.left))
+        for eq in flat.equations
+        if isinstance(eq, ast.Equation)
+        and isinstance(eq.left, ast.Expression)
+        and eq.left.operator == "+"
+    )
+    assert members == [
+        [("'d.d'.'c.c'.'i.x'", ((), (), ())), ("'s.s'.'pi.ns'.'i.x'", ((1,), (), ()))]
+    ]
+
+
+def _sum_operands(expr):
+    """Operands of a right-folded binary sum."""
+    if isinstance(expr, ast.Expression) and expr.operator == "+":
+        return [expr.operands[0], *_sum_operands(expr.operands[1])]
+    return [expr]
+
+
 def _flow_sum_signs(expr):
     """Split a flow sum expression's operand names into (positive, negated) sets."""
     positive = set()
     negated = set()
-    for operand in expr.operands:
+    for operand in _sum_operands(expr):
         if isinstance(operand, ast.ComponentRef):
             positive.add(operand.name)
         elif isinstance(operand, ast.Expression) and operand.operator == "-":
