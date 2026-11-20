@@ -4,6 +4,7 @@ import ctypes
 import gc
 import os
 import shutil
+import types
 
 import numpy as np
 
@@ -12,6 +13,7 @@ from pymoca.backends.casadi.external import (
     ExternalBuildError,
     ExternalFunctionError,
     ExternalLibrary,
+    ExternalObject,
     load_external_functions,
 )
 
@@ -123,6 +125,13 @@ def test_external_library_without_compiler(tmp_path, monkeypatch):
     monkeypatch.setenv("CC", "pymoca-no-such-compiler")
     with pytest.raises(ExternalBuildError, match="C compiler"):
         ExternalLibrary(_HALVE_GLUE, [], cache_dir=tmp_path)
+
+
+def test_external_object_null():
+    """A constructor that returns NULL fails, naming the constructor."""
+    destructor = types.SimpleNamespace(name="P.Table.destructor")
+    with pytest.raises(ExternalFunctionError, match=r"P\.Table\.constructor returned NULL"):
+        ExternalObject(None, destructor)  # type: ignore[arg-type]
 
 
 def _flat_external_functions(file_name: str, model_name: str) -> list:

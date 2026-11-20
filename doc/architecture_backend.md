@@ -15,13 +15,21 @@ feeds the backends.
 ### External Functions and Objects (MLS 12.9)
 
 The backend compiles the external C code of a model into one shared library and calls it
-numerically through CasADi callbacks.
+numerically through CasADi callbacks. External objects are ids in the CasADi graph, and
+flattening has already rejected an external object bound by a function other than its
+constructor or not bound at all (MLS 12.9.7).
 
 Choices the spec leaves open:
 
+- A model's external objects are constructed once, at generation time, from the values
+  of their constructor arguments then, and live as long as the `Model` (MLS 12.9.7 only
+  requires construction before first use). So these arguments must evaluate at generation
+  time, and a parameter changed on the `Model` afterwards does not reach the object
 - `LibraryDirectory` is searched in `<os><bits>` (such as `linux64`) and
   `<machine>-<os>` subdirectories, then itself, but not in compiler subdirectories such
   as `win64/vs2019` (MLS 12.9.4)
+- Function-local objects are destroyed in reverse construction order, so an object built
+  from another goes first (MLS 12.9.7 does not fix the order)
 
 Departures from the spec:
 
