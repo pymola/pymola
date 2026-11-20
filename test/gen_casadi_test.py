@@ -677,6 +677,22 @@ def _generate_external_object_model(model_name):
 
 
 @needs_compiler
+def test_external_object_dependencies():
+    """An object is constructed before the object whose constructor takes it (MLS 12.9.7)."""
+    casadi_model = _generate_external_object_model("DependentObjects")
+    y = casadi_model.alg_states[0].symbol
+    assert float(ca.evalf(ca.substitute(casadi_model.equations[0], y, 0))) == -2.5
+    library = casadi_model._external_objects[0].destructor.library
+    assert library.cdll.countMyTables() == 1
+    del casadi_model
+    gc.collect()
+    assert library.cdll.countMyTables() == 0
+
+    with pytest.raises(NotImplementedError, match="t is constructed from itself"):
+        _generate_external_object_model("CyclicObject")
+
+
+@needs_compiler
 def test_external_objects():
     """A model's external objects live as long as the Model (MLS 12.9.7)."""
     casadi_model = _generate_external_object_model("Table")
@@ -692,6 +708,11 @@ def test_external_objects():
     del casadi_model, residual
     gc.collect()
     assert library.cdll.countMyTables() == 0
+
+    # Constructor arguments may call functions, here an algorithm with an external call
+    casadi_model = _generate_external_object_model("ScaledTable")
+    residual = _residual_function(casadi_model)
+    np.testing.assert_allclose(-np.array(residual(0.7, 0, 0, 0)).ravel(), [7.2, 15.0, 8.1])
 
     with pytest.raises(NotImplementedError, match="myTable must evaluate at generation time"):
         _generate_external_object_model("FreeTable")
@@ -815,6 +836,14 @@ def test_external_object_arguments():
     (callback,) = [c for c in casadi_model._external_callbacks if hasattr(c, "constructors")]
     library = callback.constructors[0][1].library
     assert library.cdll.lastClosed() == 1
+
+    # Defaults of inputs depend on the other inputs, not on the model (MLS 12.4.1)
+    casadi_model = _generate_external_object_model("DefaultArgument")
+    y = casadi_model.alg_states[0].symbol
+    assert float(ca.evalf(ca.substitute(casadi_model.equations[0], y, 0))) == -2.0
+
+    with pytest.raises(NotImplementedError, match="assignment to an element of y"):
+        _generate_external_object_model("ElementArgument")
 
 
 def test_function_in_for_equation():

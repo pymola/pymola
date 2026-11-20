@@ -17,7 +17,7 @@ import numpy as np
 from pymoca import ast
 from pymoca.tree import TreeListener, TreeWalker, flatten, range_values
 
-from ._evaluate import EvaluationError, Evaluator
+from ._evaluate import EvaluationError, Evaluator, interpret_function
 from ._options import _merge_default_options
 from .external import ExternalFunction, ExternalObject, load_external_functions, object_pointer
 from .model import DelayArgument, Model, StringVariable, Variable
@@ -557,6 +557,9 @@ class Generator(TreeListener):
         self._external = None
         # Ids of the model's external objects by symbol name
         self.external_objects = {}
+        # The model's external object symbols not yet constructed, and those being constructed
+        self._unconstructed_objects: Dict[str, ast.Symbol] = {}
+        self._constructing_objects: set = set()
         # Impure external functions already warned about
         self.purity_warned = set()
 
@@ -1700,6 +1703,12 @@ class Generator(TreeListener):
         symbols = self.current_class.symbols
 
         def lookup(name):
+            if name in self._constructing_objects:
+                raise EvaluationError(f"External object {name} is constructed from itself")
+            if name in self._unconstructed_objects:
+                self._construct_external_object(name)
+            if name in self.external_objects:
+                return object_pointer(self.external_objects[name])
             if name in symbols and "input" in symbols[name].prefixes:
                 # Its default only applies to calls without it
                 raise NotImplementedError(f"{name} is an input of {self.current_class.name}")
@@ -1710,7 +1719,16 @@ class Generator(TreeListener):
                 return ordinal
             return evaluate(symbols[name].value)
 
-        evaluate = Evaluator(lookup)
+        def call(name, args):
+            tree = self.root.classes.get(name)
+            if tree is None:
+                raise NotImplementedError(f"Cannot evaluate a call to {name}")
+            # Missing inputs take their defaults, evaluated in the callee (MLS 12.4.1)
+            if tree.external is not None:
+                return self.get_external_function(name)(*args)
+            return interpret_function(tree, args, call)
+
+        evaluate = Evaluator(lookup, call)
         return evaluate
 
     @property
@@ -1782,24 +1800,35 @@ class Generator(TreeListener):
 
     def _construct_external_objects(self, tree: ast.Class) -> None:
         """Construct the external objects of a model, which live as long as the Model."""
+        self._unconstructed_objects = {
+            s.name: s for s in tree.symbols.values() if str(s.type) in tree.external_objects
+        }
+        while self._unconstructed_objects:
+            self._construct_external_object(next(iter(self._unconstructed_objects)))
+
+    def _construct_external_object(self, name: str) -> None:
+        """Construct a model's external object, after the objects its arguments use."""
+        tree = self.current_class
+        symbol = self._unconstructed_objects.pop(name)
+        self._constructing_objects.add(name)
         evaluate = self.evaluator()
-        for symbol in list(tree.symbols.values()):
-            lifecycle = tree.external_objects.get(str(symbol.type))
-            if lifecycle is None:
-                continue
-            try:
-                args = [evaluate(operand) for operand in symbol.value.operands]
-            except (NotImplementedError, ValueError) as e:
-                raise NotImplementedError(
-                    f"The constructor arguments of external object {symbol.name} must evaluate"
-                    f" at generation time: {e}"
-                ) from e
-            constructor, destructor = map(self.get_external_function, lifecycle)
-            (pointer,) = constructor(*args)
-            external_object = ExternalObject(pointer, destructor)
-            self.model._external_objects.append(external_object)
-            self.external_objects[symbol.name] = external_object.id
-            del tree.symbols[symbol.name]
+        try:
+            args = [evaluate(operand) for operand in symbol.value.operands]
+        except (NotImplementedError, ValueError, KeyError) as e:
+            raise NotImplementedError(
+                f"The constructor arguments of external object {name} must evaluate"
+                f" at generation time: {e}"
+            ) from e
+        finally:
+            self._constructing_objects.discard(name)
+        constructor, destructor = map(
+            self.get_external_function, tree.external_objects[str(symbol.type)]
+        )
+        (pointer,) = constructor(*args)
+        external_object = ExternalObject(pointer, destructor)
+        self.model._external_objects.append(external_object)
+        self.external_objects[name] = external_object.id
+        del tree.symbols[name]
 
     def _local_objects_function(self, tree, inputs, outputs, tmp, objects):
         """Return a callback for a function with protected external objects (MLS 12.9.7)."""
