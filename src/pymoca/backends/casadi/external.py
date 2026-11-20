@@ -12,7 +12,11 @@ import tempfile
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence
 
+import numpy as np
+
 from pymoca import ast
+
+from ._evaluate import EvaluationError, Evaluator
 
 logger = logging.getLogger("pymoca")
 
@@ -421,3 +425,316 @@ class ExternalLibrary:
             # Atomic, so concurrent builds of the same library never load a partial file
             os.replace(output, target)
         return target
+
+
+class _CType:
+    """C representation of a Modelica scalar type (MLS 12.9.1.1)."""
+
+    def __init__(self, name: str, ctype, dtype=None):
+        self.name = name
+        self.ctype = ctype
+        self.dtype = dtype
+
+
+_REAL = _CType("double", ctypes.c_double, np.float64)
+_INTEGER = _CType("int", ctypes.c_int, np.intc)
+_STRING = _CType("const char *", ctypes.c_char_p)
+_OBJECT = _CType("void *", ctypes.c_void_p)
+_SIZE = _CType("size_t", ctypes.c_size_t)
+_BUILTIN_TYPES = {"Real": _REAL, "Integer": _INTEGER, "Boolean": _INTEGER, "String": _STRING}
+
+
+class _Argument:
+    """One argument of an external call, or its returned output.
+
+    An argument without *symbol* is an input whose value is its *expression*.
+    """
+
+    def __init__(
+        self,
+        ctype: _CType,
+        symbol: Optional[ast.Symbol] = None,
+        expression=None,
+        is_array: bool = False,
+    ):
+        self.ctype = ctype
+        self.symbol = symbol
+        self.expression = expression
+        self.is_array = (
+            is_array or symbol is not None and ast.count_dimensions(symbol.dimensions) > 0
+        )
+        self.is_input = symbol is None or "input" in symbol.prefixes
+
+    def c_parameter(self) -> str:
+        if self.is_input and not self.is_array:
+            return self.ctype.name
+        if self.is_input and self.ctype is not _STRING:
+            return f"const {self.ctype.name} *"
+        # An output string is set to a string that the callee allocated
+        return f"{self.ctype.name} *"
+
+    def c_expression(self, index: int) -> str:
+        parameter = self.c_parameter()
+        if self.is_input and not self.is_array:
+            return f"*({parameter} *)a[{index}]"
+        return f"({parameter})a[{index}]"
+
+
+class ExternalFunction:
+    """A flat external function, called numerically through a generated C wrapper (MLS 12.9)."""
+
+    def __init__(self, tree: ast.Class, wrapper: str):
+        self.tree = tree
+        self.name = tree.name
+        self.wrapper = wrapper
+        self.external = tree.external
+        self.library: Optional[ExternalLibrary] = None
+        self.inputs = [s for s in tree.symbols.values() if "input" in s.prefixes]
+        self.outputs = [s for s in tree.symbols.values() if "output" in s.prefixes]
+        language = self.external.language
+        # "C" or a specific C standard such as "C99"
+        if not (language == "builtin" or language.startswith("C")):
+            raise NotImplementedError(
+                f"External function {self.name}: language {language!r} is not supported"
+            )
+        self.column_major = self.external.array_layout == "columnMajor"
+        output = self.external.output
+        self.returned = None if output is None else self._argument(output)
+        self.arguments = [self._argument(arg) for arg in self.external.arguments]
+
+    def ctype_of(self, symbol: ast.Symbol) -> _CType:
+        type_name = str(symbol.type)
+        if type_name in _BUILTIN_TYPES:
+            return _BUILTIN_TYPES[type_name]
+        if type_name in self.tree.external_objects:
+            return _OBJECT
+        # Enumerations are passed as their ordinal (MLS 12.9.1.1)
+        return _INTEGER
+
+    def is_external_object(self, symbol: ast.Symbol) -> bool:
+        return self.ctype_of(symbol) is _OBJECT
+
+    def _binding(self, symbol: ast.Symbol):
+        """Return the binding expression of *symbol*, or None if it has none."""
+        binding = symbol.value
+        return None if isinstance(binding, ast.Primary) and binding.value is None else binding
+
+    def _argument(self, expression) -> _Argument:
+        if isinstance(expression, ast.ComponentRef) and expression.name in self.tree.symbols:
+            if any(i is not None for dims in expression.indices for i in dims):
+                raise NotImplementedError(
+                    f"External function {self.name}: subscripted argument {expression}"
+                )
+            symbol = self.tree.symbols[expression.name]
+            ctype = self.ctype_of(symbol)
+            if "constant" in symbol.prefixes or "parameter" in symbol.prefixes:
+                # Passed as an input (MLS 12.9.1)
+                return _Argument(
+                    ctype, None, expression, ast.count_dimensions(symbol.dimensions) > 0
+                )
+            return _Argument(ctype, symbol)
+        if isinstance(expression, ast.ComponentRef) and any(
+            name.startswith(f"{expression.name}.") for name in self.tree.symbols
+        ):
+            raise NotImplementedError(
+                f"External function {self.name}: record argument {expression}"
+            )
+        if isinstance(expression, ast.Expression) and str(expression.operator) == "size":
+            array, dim = expression.operands
+            symbol = self.tree.symbols.get(str(array))
+            k = self._evaluator({})(dim)
+            if symbol is not None and ast.count_dimensions(symbol.dimensions) < k:
+                # Flat symbols lack the dimensions of a short class type such as Real[2]
+                raise NotImplementedError(
+                    f"External function {self.name}: {array} has no dimension {k}"
+                )
+            return _Argument(_SIZE, None, expression)
+        # A scalar constant, typed by its value
+        value = self._evaluator({})(expression)
+        if isinstance(value, str):
+            return _Argument(_STRING, None, expression)
+        return _Argument(_REAL if isinstance(value, float) else _INTEGER, None, expression)
+
+    def glue(self, declare: bool) -> str:
+        """Return the C wrapper, with a prototype of the external function if *declare*."""
+        ret = self.returned.ctype.name if self.returned is not None else "void"
+        name = self.external.external_name
+        lines = []
+        if declare:
+            parameters = ", ".join(a.c_parameter() for a in self.arguments) or "void"
+            lines.append(f"{ret} {name}({parameters});")
+        call = "{}({})".format(
+            name, ", ".join(a.c_expression(i + 1) for i, a in enumerate(self.arguments))
+        )
+        statement = f"*({ret} *)a[0] = {call};" if self.returned is not None else f"{call};"
+        lines += [
+            f"PYMOCA_EXPORT int {self.wrapper}(void **a) {{",
+            "    PYMOCA_TRY",
+            f"    {statement}",
+            "    PYMOCA_END",
+            "}",
+        ]
+        return "\n".join(lines)
+
+    def _evaluator(self, values: dict) -> Evaluator:
+        def lookup(name):
+            if name in values:
+                return values[name]
+            symbol = self.tree.symbols.get(name)
+            if symbol is None:
+                raise EvaluationError(f"Unknown name {name} in external function {self.name}")
+            binding = self._binding(symbol)
+            if binding is None:
+                raise EvaluationError(f"{name} has no value in external function {self.name}")
+            values[name] = evaluator(binding)
+            return values[name]
+
+        evaluator = Evaluator(lookup)
+        return evaluator
+
+    def _shape(self, symbol: ast.Symbol, evaluate) -> tuple:
+        shape = []
+        for dims in symbol.dimensions:
+            for dim in dims:
+                if isinstance(dim, ast.Primary) and dim.value is None:
+                    continue
+                if isinstance(dim, ast.Slice):
+                    raise NotImplementedError(
+                        f"External function {self.name}: the size of {symbol.name} is unknown"
+                    )
+                shape.append(int(evaluate(dim)))
+        return tuple(shape)
+
+    def _storage(self, ctype: _CType, value, is_array: bool, copy: bool = False):
+        """Return the ctypes storage of a value and a pointer to it.
+
+        An array is a *copy* of the value if the external code may write it.
+        """
+        if ctype is _STRING:
+            if is_array:
+                strings = [None if s is None else s.encode("utf-8") for s in np.ravel(value)]
+                storage = (ctypes.c_char_p * max(len(strings), 1))(*strings)
+            else:
+                storage = ctypes.c_char_p(None if value is None else value.encode("utf-8"))
+            return storage, ctypes.addressof(storage)
+        if is_array:
+            order = "F" if self.column_major else "C"
+            convert = np.array if copy else np.asarray
+            array = convert(value, dtype=ctype.dtype, order=order)
+            return array, array.ctypes.data
+        storage = ctype.ctype(value)
+        return storage, ctypes.addressof(storage)
+
+    @staticmethod
+    def _read(ctype: _CType, symbol: ast.Symbol, storage, is_array: bool):
+        if ctype is _STRING:
+            if is_array:
+                return [(s or b"").decode("utf-8") for s in storage]
+            return (storage.value or b"").decode("utf-8")
+        if is_array:
+            return np.ascontiguousarray(storage)
+        value = storage.value
+        type_name = str(symbol.type)
+        if type_name == "Boolean":
+            return bool(value)
+        return value
+
+    def __call__(self, *inputs) -> list:
+        """Call the function with its inputs in declaration order and return its outputs.
+
+        Arrays are numpy arrays, strings are str, and external objects are pointers. Missing
+        trailing inputs take their default values.
+
+        Raises:
+            ExternalFunctionError: if the external code calls ModelicaError
+        """
+        assert self.library is not None, "bind() the function to its library first"
+        if len(inputs) > len(self.inputs):
+            raise TypeError(
+                f"{self.name} takes {len(self.inputs)} inputs, {len(inputs)} were given"
+            )
+        values = {s.name: v for s, v in zip(self.inputs, inputs)}
+        evaluate = self._evaluator(values)
+        for symbol in self.inputs[len(inputs) :]:
+            # Defaults are evaluated in the function, with the other inputs (MLS 12.4.1)
+            try:
+                evaluate.lookup(symbol.name)
+            except EvaluationError as e:
+                raise TypeError(f"{self.name}: no argument for input {symbol.name}") from e
+
+        storage = {}
+        for symbol in self.tree.symbols.values():
+            if "constant" in symbol.prefixes or "parameter" in symbol.prefixes:
+                continue
+            ctype = self.ctype_of(symbol)
+            is_array = ast.count_dimensions(symbol.dimensions) > 0
+            if "input" in symbol.prefixes or self._binding(symbol) is not None:
+                # Bindings of outputs and protected variables come before the call (MLS 12.9)
+                value = evaluate.lookup(symbol.name)
+            elif ctype is _STRING:
+                value = np.full(self._shape(symbol, evaluate), None) if is_array else None
+            else:
+                shape = self._shape(symbol, evaluate)
+                value = np.zeros(shape, dtype=ctype.dtype) if is_array else 0
+            copy = "input" not in symbol.prefixes
+            storage[symbol.name] = self._storage(ctype, value, is_array, copy)
+            values.setdefault(symbol.name, value)
+
+        keep = []
+        pointers = (ctypes.c_void_p * (len(self.arguments) + 1))()
+        returned = self.returned
+        if returned is not None:
+            pointers[0] = storage[returned.symbol.name][1]
+        for i, argument in enumerate(self.arguments, 1):
+            if argument.symbol is not None:
+                pointers[i] = storage[argument.symbol.name][1]
+                continue
+            value = evaluate(argument.expression)
+            item, pointer = self._storage(argument.ctype, value, argument.is_array)
+            keep.append(item)
+            pointers[i] = pointer
+
+        try:
+            self.library.call(self.wrapper, pointers)
+            return [
+                self._read(
+                    self.ctype_of(s),
+                    s,
+                    storage[s.name][0],
+                    ast.count_dimensions(s.dimensions) > 0,
+                )
+                for s in self.outputs
+            ]
+        finally:
+            self.library.free_strings()
+
+
+def load_external_functions(
+    functions: Sequence[ast.Class],
+    external_library_paths: Sequence[str] = (),
+    cache_dir: Optional[Path] = None,
+) -> dict:
+    """Build one library for the flat external *functions* and return them by name.
+
+    An unsupported function maps to its NotImplementedError, so that only a call of it fails.
+    """
+    loaded: dict = {}
+    for i, f in enumerate(functions):
+        try:
+            loaded[f.name] = ExternalFunction(f, f"pymoca_ext_{i}")
+        except NotImplementedError as e:
+            loaded[f.name] = e
+    supported = [f for f in loaded.values() if isinstance(f, ExternalFunction)]
+    includes = [inc for f in supported for inc in f.external.resources.includes]
+    glue = ['#include "pymoca_external.h"', *dict.fromkeys(includes)]
+    for function in supported:
+        glue.append(function.glue(declare=not function.external.resources.includes))
+    library = ExternalLibrary(
+        "\n".join(glue) + "\n",
+        [f.external.resources for f in supported],
+        external_library_paths,
+        cache_dir,
+    )
+    for function in supported:
+        function.library = library
+    return loaded
