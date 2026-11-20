@@ -386,7 +386,9 @@ able to preserve the declaration order of components)." This ordering deviation 
 before inherited) remains a known limitation for functions whose inputs or outputs are
 interleaved across local declarations and an extends clause. We have kept this
 limitation for now to avoid additional significant changes on top of what is already a
-huge change.
+huge change. For an external function with a default call it also changes the C argument
+order: `function f input Real b; extends base; input Real c; external "C"; end f;` with
+`base` declaring `input Real a` calls `f(b, c, a)` where the spec gives `f(b, a, c)`.
 
 The spec later says: "At the end, the current instance is checked whether their children
 (including children of extends-clauses) with the same name are identical and only the
@@ -683,6 +685,24 @@ Primarily this is so the intermediate connector symbols (e.g. `plug_p`) that
 `plug_p.pin` resolve. It also matters for the mutation hazard above: the walker descends
 into `_connector_type`, so the strip/restore must bracket a walk that already sees the
 fully-populated connector symbols.
+
+### External Functions and Objects (MLS 12.7.1, 12.9)
+
+Choices the spec leaves open:
+
+- A default call returns a single output by value only when it is a scalar. MLS 12.9.2
+  does not allow an array return type, so a single array output is passed as an argument
+  with its sizes, like the outputs of a call with several outputs. An explicit call that
+  returns an array is rejected
+- A function that extends a function with a default call inherits that call as built for
+  the base function, with its name and formals. Formals the derived function adds are not
+  passed, since the C function is declared for the base
+
+Not implemented:
+
+- Record arguments of an external function (MLS 12.9.1.3). The flat function holds only
+  the fields of a record formal, such as `r.a`, not the formal `r` that the external call
+  passes, so a backend cannot build the struct
 
 ## TODO / WIP / Stubs
 
