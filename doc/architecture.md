@@ -697,6 +697,14 @@ Choices the spec leaves open:
 - A function that extends a function with a default call inherits that call as built for
   the base function, with its name and formals. Formals the derived function adds are not
   passed, since the C function is declared for the base
+- A function inherits derivative annotations through extends, as it does the external
+  clause, unless it declares its own or declares formals of its own. A derivative is only
+  valid for the same inputs and outputs, and a short class definition is the same as an
+  extends without new elements (MLS 4.5.1)
+- A derivative annotation naming something other than a function, or with an `order` that
+  is not a positive integer literal, drops all derivative annotations of that function with
+  a warning instead of an error. MLS 12.7.1 does not oblige a tool to use a derivative, and
+  dropping only some of them would let a backend take an order 2 derivative for order 1
 
 Accepted without a check:
 
@@ -704,6 +712,9 @@ Accepted without a check:
   attribute modifications such as `start`
 - Shape of an external object class beyond the lifecycle function counts: other elements,
   a `replaceable` constructor, and the type of the constructor output and destructor input
+- Unknown derivative attributes, `noDerivative` and `zeroDerivative` naming an input that
+  does not exist, and a derivative function whose inputs and outputs do not match the
+  annotated function
 
 Not implemented:
 
