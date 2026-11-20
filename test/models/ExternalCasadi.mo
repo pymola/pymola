@@ -45,6 +45,21 @@ package ExternalCasadi
     annotation(Library = "ExternalCasadi");
   end sumWithWork;
 
+  function lookupScale
+    input String key;
+    input Real x;
+    output Real y;
+  external "C" y = lookupScale(key, x)
+    annotation(Library = "ExternalCasadi");
+  end lookupScale;
+
+  function twiceSqrt
+    input Real x;
+    output Real y;
+  algorithm
+    y := 2 * checkedSqrt(x);
+  end twiceSqrt;
+
   function addInPlace
     input Real x;
     output Real y = 2.5;
@@ -84,6 +99,32 @@ package ExternalCasadi
   external "C" addIndices(a, size(a, 1), size(a, 2), b)
     annotation(Library = "ExternalCasadi", arrayLayout = "columnMajor");
   end addIndices;
+
+  function lengths
+    input String names[:];
+    output Real y[size(names, 1)];
+  external "C" lengths(names, size(names, 1), y)
+    annotation(Library = "ExternalCasadi");
+  end lengths;
+
+  model StringArray
+    input Real u;
+    Real y[3] = lengths({"ab", "c", "a\\b"});
+  end StringArray;
+
+  model Numeric
+    input Real u;
+    parameter String key = "double";
+    Real y[2] = weightedSum({{1, 2}, {3, u}}, {10, 1});
+    Real z;
+    Integer m;
+    Real r = checkedSqrt(u);
+    Real w = sumWithWork({u, 2});
+    Real d = lookupScale(key, u);
+    Real q = twiceSqrt(u);
+  equation
+    (z, m) = scaleShift(u, 2, true, 3);
+  end Numeric;
 
   model Calls
     Real y[2] = weightedSum({{1, 2}, {3, 4}}, {10, 1});
