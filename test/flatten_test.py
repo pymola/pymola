@@ -1312,6 +1312,107 @@ def test_function_binding_names():
     assert [str(o) for o in binding.right.operands] == ["k", "x"]
 
 
+def test_function_binding_statements():
+    """Non-input bindings of a function run before its algorithm (MLS 12.4.4)."""
+    func = _function_binding_test_function()
+    assert [s.left[0].name for s in func.statements] == ["a", "y"]
+    assert func.symbols["k"].value.value == 2
+
+
+def _function_statement_targets(src: str, function: str) -> list[str]:
+    flat_tree = tree.flatten(parser.parse(src), ast.ComponentRef.from_string("P.M"))
+    return [s.left[0].name for s in flat_tree.classes[function].statements]
+
+
+@pytest.mark.parametrize(
+    "functions, call, expected",
+    [
+        (
+            """
+            function f
+              input Real x; output Real y;
+            protected
+              Real a = b; Real b = x;
+            algorithm
+              b := 2 * b; y := a;
+            end f;
+            """,
+            "f(1.0)",
+            ["b", "a", "b", "y"],
+        ),
+        (
+            """
+            function f0
+              input Real x; output Real y;
+            protected
+              Real a = 2 * x;
+            algorithm
+              y := a;
+            end f0;
+            function f
+              extends f0;
+            protected
+              Real b = a + 1;
+            algorithm
+              a := 0; y := b;
+            end f;
+            """,
+            "f(1.0)",
+            ["a", "b", "y", "a", "y"],
+        ),
+        (
+            """
+            function f
+              input Real x; output Real y;
+            protected
+              Real a = b + 1; Real b = c; Real c = 2 * x;
+            algorithm
+              y := a;
+            end f;
+            """,
+            "f(1.0)",
+            ["c", "b", "a", "y"],
+        ),
+        (
+            """
+            record R Real x = 1; Real z = 2; end R;
+            function f
+              input R r; output Real y;
+            algorithm
+              y := r.x + r.z;
+            end f;
+            """,
+            "f(R(x = 5, z = 6))",
+            ["y"],
+        ),
+    ],
+)
+def test_function_binding_order(functions, call, expected):
+    """Bindings run in dependency order, input record fields are arguments (MLS 12.4.4)."""
+    src = f"package P {functions} model M Real y = {call}; end M; end P;"
+    assert _function_statement_targets(src, "P.f") == expected
+
+
+def test_function_binding_cycle():
+    """Bindings that depend on each other in a cycle fail (MLS 12.4.4)."""
+    src = """
+    package P
+      function f
+        input Real x; output Real y;
+      protected
+        Real a = b; Real b = a;
+      algorithm
+        y := a;
+      end f;
+      model M Real y = f(1.0); end M;
+    end P;
+    """
+    with pytest.raises(
+        tree.ModelicaSemanticError, match="a, b in function P.f depend on each other"
+    ):
+        _function_statement_targets(src, "P.f")
+
+
 def test_inherited_equation_refs_resolved():
     """Equations referencing inherited (via extends) symbols flatten before resolution (MLS 5.6.2)."""
     flat = parse_and_flatten_model("InheritedEquationConnector.mo", "P.B")

@@ -1777,6 +1777,11 @@ def flatten_to_tree(root: ast.Tree, class_name: ast.ComponentRef) -> ast.Tree:
     flat_instance = flatten_instance(instance, expand_connect=False)
 
     # 3. Convert InstanceClass → ast.Class
+    inputs = {
+        name: _input_formals(func)
+        for name, func in flat_instance.functions.items()
+        if isinstance(func, InstanceClass)
+    }
     flat_class = _instance_to_ast_class(flat_instance)
 
     # 4. Add connector-level symbols with _connector_type for expand_connectors.
@@ -1817,8 +1822,8 @@ def flatten_to_tree(root: ast.Tree, class_name: ast.ComponentRef) -> ast.Tree:
 
     # 6. Post-processing (same order as legacy flatten)
     expand_connectors(flat_class)
-    for func in flat_class.functions.values():
-        add_variable_value_statements(func)
+    for name, func in flat_class.functions.items():
+        add_variable_value_statements(func, inputs.get(name, set()))
     annotate_states(flat_class)
 
     # 6. Build ast.Tree
@@ -2081,11 +2086,75 @@ def expand_connectors(node: ast.Class) -> None:
             del node.symbols[i]
 
 
-def add_variable_value_statements(node: ast.Class) -> None:
-    for sym in node.symbols.values():
+def add_variable_value_statements(node: ast.Class, inputs: set[str]) -> None:
+    """Turn the non-input bindings of a function into leading statements (MLS 12.4.4).
+
+    Raises:
+        ModelicaSemanticError: if the bindings depend on each other in a cycle
+    """
+    bound = {}
+    for name, sym in node.symbols.items():
+        # Bindings of inputs, including record input fields, are default arguments
+        if "input" in sym.prefixes or name.split(".")[0] in inputs:
+            continue
         if not (isinstance(sym.value, ast.Primary) and sym.value.value is None):
-            node.statements.append(ast.AssignmentStatement(left=[sym], right=sym.value))
-            sym.value = ast.Primary(value=None)
+            bound[name] = sym
+    deps = {
+        name: {
+            other
+            for ref in _referenced_names(sym.value)
+            for other in bound
+            if other == ref or other.startswith(ref + ".")
+        }
+        for name, sym in bound.items()
+    }
+    bindings = []
+    while deps:
+        # Declaration order among the bindings whose dependencies have run
+        ready = next((n for n, d in deps.items() if not d & deps.keys()), None)
+        if ready is None:
+            raise ModelicaSemanticError(
+                f"Bindings of {', '.join(deps)} in function {node.name} depend on each other"
+            )
+        del deps[ready]
+        sym = bound[ready]
+        bindings.append(ast.AssignmentStatement(left=[sym], right=sym.value))
+        sym.value = ast.Primary(value=None)
+    node.statements[:0] = bindings
+
+
+def _referenced_names(expr) -> set[str]:
+    """Return the full names of the component references in *expr*."""
+    names: set[str] = set()
+    children: set[int] = set()
+
+    class Collector(TreeListener):
+        def enterComponentRef(self, tree: ast.ComponentRef) -> None:
+            children.update(id(c) for c in tree.child)
+            if id(tree) not in children:
+                names.add(".".join(tree.to_tuple()))
+
+    TreeWalker().walk(Collector(), expr)
+    return names
+
+
+def _input_formals(func: InstanceClass) -> set[str]:
+    """Return the names of the input formals of a flat function, including inherited ones."""
+    ref = func.ast_ref
+    own = list(ref.symbols.values()) if isinstance(ref, ast.Class) else []
+    inherited = [
+        s for e in func.extends if isinstance(e, InstanceClass) for s in _declared_symbols(e)
+    ]
+    return {s.name for s in own + inherited if "input" in s.prefixes}
+
+
+def _declared_symbols(cls: InstanceClass) -> list[InstanceSymbol]:
+    """Return the components declared in *cls* in flat order, first name wins."""
+    symbols: dict[str, InstanceSymbol] = dict(cls.symbols)  # type: ignore[arg-type]
+    for base in (e for e in cls.extends if isinstance(e, InstanceClass)):
+        for sym in _declared_symbols(base):
+            symbols.setdefault(sym.name, sym)
+    return list(symbols.values())
 
 
 class StateAnnotator(TreeListener):
