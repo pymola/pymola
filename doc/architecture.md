@@ -698,6 +698,13 @@ Choices the spec leaves open:
   the base function, with its name and formals. Formals the derived function adds are not
   passed, since the C function is declared for the base
 
+Accepted without a check:
+
+- Binding rules of external objects (MLS 12.9.7): an input with a default binding and
+  attribute modifications such as `start`
+- Shape of an external object class beyond the lifecycle function counts: other elements,
+  a `replaceable` constructor, and the type of the constructor output and destructor input
+
 Not implemented:
 
 - Record arguments of an external function (MLS 12.9.1.3). The flat function holds only

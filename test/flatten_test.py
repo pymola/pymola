@@ -1572,10 +1572,37 @@ def test_external_object():
     assert constructor in flat.functions
     assert "interpolTable" in flat.functions["ExternalObjectTest.interpolateMyTable"].symbols
 
+    destructor = "ExternalObjectTest.MyTable.destructor"
+    lifecycle = {"ExternalObjectTest.MyTable": (constructor, destructor)}
+    assert flat.external_objects == lifecycle
+    assert flat.functions[destructor].external.external_name == "closeMyTable"
+
     flat = parse_and_flatten_model("ExternalObject.mo", "ExternalObjectTest.TableInFunction")
     func = flat.functions["ExternalObjectTest.interpolateMyTableFunc"]
     assert func.symbols["myTable"].value.operator == constructor
-    assert constructor in flat.functions
+    assert func.external_objects == lifecycle
+    assert {constructor, destructor} <= flat.functions.keys()
+
+    flat_tree = tree.flatten(
+        parse_model_files("ExternalObject.mo"),
+        ast.ComponentRef.from_string("ExternalObjectTest.Table"),
+    )
+    flat_class = flat_tree.classes["ExternalObjectTest.Table"]
+    assert str(flat_class.symbols["myTable"].type) == "ExternalObjectTest.MyTable"
+    assert flat_class.external_objects == lifecycle
+    interpolate = flat_tree.classes["ExternalObjectTest.interpolateMyTable"]
+    assert str(interpolate.symbols["interpolTable"].type) == "ExternalObjectTest.MyTable"
+
+
+def test_external_object_function_binding():
+    """A protected external object of a function keeps its constructor binding (MLS 12.9.7)."""
+    flat_tree = tree.flatten(
+        parse_model_files("ExternalObject.mo"),
+        ast.ComponentRef.from_string("ExternalObjectTest.TableInFunction"),
+    )
+    func = flat_tree.classes["ExternalObjectTest.interpolateMyTableFunc"]
+    assert "myTable" not in [s.left[0].name for s in func.statements]
+    assert str(func.symbols["myTable"].value.operator) == "ExternalObjectTest.MyTable.constructor"
 
 
 def test_user_external_object_class():
@@ -1603,6 +1630,30 @@ package P
     extends ExternalObject;
     function destructor input NoConstructor o; end destructor;
   end NoConstructor;
+  class NoDestructor
+    extends ExternalObject;
+    function constructor input Real x; output NoDestructor o; end constructor;
+  end NoDestructor;
+  class TwoOutputs
+    extends ExternalObject;
+    function constructor input Real x; output TwoOutputs o; output Real y; end constructor;
+    function destructor input TwoOutputs o; end destructor;
+  end TwoOutputs;
+  class DestructorOutput
+    extends ExternalObject;
+    function constructor input Real x; output DestructorOutput o; end constructor;
+    function destructor input DestructorOutput o; output Real y; end destructor;
+  end DestructorOutput;
+  class NoOutput
+    extends ExternalObject;
+    function constructor input Real x; end constructor;
+    function destructor input NoOutput o; end destructor;
+  end NoOutput;
+  class NoInput
+    extends ExternalObject;
+    function constructor input Real x; output NoInput o; end constructor;
+    function destructor end destructor;
+  end NoInput;
   class ShortT = T;
   class DerivedT extends T; end DerivedT;
   model ModelT
@@ -1611,12 +1662,18 @@ package P
     function destructor input ModelT o; end destructor;
   end ModelT;
   model MissingConstructor NoConstructor t = NoConstructor(1.0); end MissingConstructor;
+  model MissingDestructor NoDestructor t; end MissingDestructor;
   model Short ShortT t = ShortT(1.0); end Short;
+  model Constructor TwoOutputs t = TwoOutputs(1.0); end Constructor;
+  model Destructor DestructorOutput t = DestructorOutput(1.0); end Destructor;
+  model ConstructorNoOutput NoOutput t = NoOutput(1.0); end ConstructorNoOutput;
+  model DestructorNoInput NoInput t = NoInput(1.0); end DestructorNoInput;
   model Derived DerivedT t = DerivedT(1.0); end Derived;
   model Restriction ModelT t = ModelT(1.0); end Restriction;
   model ExplicitConstructor T t = T.constructor(1.0); end ExplicitConstructor;
   model ExplicitDestructor T t = T(1.0); algorithm T.destructor(t); end ExplicitDestructor;
   model Predefined ExternalObject o; end Predefined;
+  model Unbound T t; end Unbound;
 end P;
 """
 
@@ -1625,18 +1682,68 @@ end P;
     "model, message",
     [
         ("MissingConstructor", "P.NoConstructor has no constructor"),
+        ("MissingDestructor", "P.NoDestructor has no destructor"),
+        ("Constructor", "P.TwoOutputs.constructor must have one output"),
+        ("Destructor", "P.DestructorOutput.destructor must have one input and no outputs"),
         ("Short", "P.ShortT must not extend external object class P.T"),
         ("Derived", "P.DerivedT must not extend external object class P.T"),
         ("Restriction", "P.ModelT must be a class, not a model"),
         ("ExplicitConstructor", "P.T.constructor must not be called explicitly"),
         ("ExplicitDestructor", "P.T.destructor must not be called explicitly"),
         ("Predefined", "Partial class ExternalObject cannot be a component type"),
+        ("ConstructorNoOutput", "P.NoOutput.constructor must have one output"),
+        ("DestructorNoInput", "P.NoInput.destructor must have one input and no outputs"),
+        ("Unbound", "External object t has no binding"),
     ],
 )
 def test_external_object_errors(model, message):
     """Malformed or derived external object classes and lifecycle calls fail (MLS 12.9.7)."""
     with pytest.raises(tree.ModelicaSemanticError, match=message):
         tree.flatten_class(parser.parse(_EXTERNAL_OBJECT_ERRORS), f"P.{model}")
+
+
+def test_external_object_bindings():
+    """An external object may be bound by any expression in its declaration (MLS 12.9.7)."""
+    src = """
+    package V
+      class T
+        extends ExternalObject;
+        function constructor input Real x; output T t; external "C" t = mk(x); end constructor;
+        function destructor input T t; external "C" del(t); end destructor;
+      end T;
+      function use input T t; output Real y; external "C" y = use(t); end use;
+      model Alias T t = T(1.0); T u = t; Real y = use(u); end Alias;
+      model Leaf input T t; Real y = use(t); end Leaf;
+      model Pass T t = T(1.0); Leaf l(t = t); end Pass;
+      model Arr T t[2] = {T(1.0), T(2.0)}; Real y = use(t[1]); end Arr;
+      model Cond parameter Boolean b = true; T t = if b then T(1.0) else T(2.0); end Cond;
+      model Outer outer T t; Real y = use(t); end Outer;
+      model Inner inner T t = T(1.0); Outer o; end Inner;
+    end V;
+    """
+    bindings = {"Alias": "u", "Pass": "l.t", "Arr": "t", "Cond": "t", "Inner": "t"}
+    for model, name in bindings.items():
+        flat = tree.flatten_class(parser.parse(src), f"V.{model}")
+        assert flat.external_objects == {"V.T": ("V.T.constructor", "V.T.destructor")}
+        assert flat.symbols[name].value is not None
+
+
+def test_external_object_inherited_lifecycle():
+    """Constructor and destructor formals may be inherited through extends (MLS 12.9.7)."""
+    src = """
+    package P
+      function mk input Real x; output T o; external "C" o = mk(x); end mk;
+      function rm input T o; external "C" rm(o); end rm;
+      class T
+        extends ExternalObject;
+        function constructor extends mk; end constructor;
+        function destructor extends rm; end destructor;
+      end T;
+      model M T t = T(1.0); end M;
+    end P;
+    """
+    flat = tree.flatten_class(parser.parse(src), "P.M")
+    assert flat.external_objects == {"P.T": ("P.T.constructor", "P.T.destructor")}
 
 
 def _function_binding_test_function():
@@ -1970,11 +2077,15 @@ def test_idealgash2o_stale_stub_import():
     reason="MSL-4.0.x submodule not present",
 )
 def test_msl_external_table_functions():
-    """MSL table functions flatten with explicit external calls and resolved resources."""
+    """MSL table functions flatten with external calls, resources and object lifecycle."""
     root = parser.modelicapath_to_tree([MSL4_DIR])
     flat = tree.flatten_class(
         root, "Modelica.Electrical.Machines.Examples.InductionMachines.IMC_Conveyor"
     )
+    table = "Modelica.Blocks.Types.ExternalCombiTimeTable"
+    lifecycle = (table + ".constructor", table + ".destructor")
+    assert flat.external_objects == {table: lifecycle}
+    assert set(lifecycle) <= flat.functions.keys()
     c_sources = os.path.join(os.path.realpath(MSL4_DIR), "Modelica", "Resources", "C-Sources")
     table_funcs = [
         func
