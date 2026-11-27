@@ -1325,8 +1325,9 @@ def _flatten_name(
     element_full_name = element_instance_name_tuple(element)
     flat_name_start = 0
     for names in zip(element_full_name, remove_prefix.split(".")):
-        if names[0] == names[1]:
-            flat_name_start += 1
+        if names[0] != names[1]:
+            break
+        flat_name_start += 1
     return ".".join(element_full_name[flat_name_start:])
 
 
