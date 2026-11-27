@@ -1358,6 +1358,45 @@ def test_user_defined_enum_flatten():
     assert not any(name.startswith("e.") for name in flat.symbols)
 
 
+def test_if_expression_binding_names():
+    """Names in an if-expression binding resolve where it is declared (MLS 5.3.1)."""
+    src = """
+    package P
+      type E = enumeration(a, b);
+      model C
+        Real y = if E.b > E.a then 1.0 else 0.0;
+      end C;
+    end P;
+    package Q
+      type E = enumeration(b, a);
+      model M
+        P.C c;
+      end M;
+    end Q;
+    """
+    flat = tree.flatten_class(parser.parse(src), "Q.M")
+    (equation,) = flat.equations
+    assert [str(o) for o in equation.right.conditions[0].operands] == ["P.E.b", "P.E.a"]
+
+
+def test_if_expression_binding_calls():
+    """Functions called in an if-expression binding or modification are flattened."""
+    src = """
+    package P
+      function f input Real u; output Real y; algorithm y := 2 * u; end f;
+      model C
+        parameter Boolean c = true;
+        parameter Real p = if c then f(1.0) else 0.0;
+      end C;
+      model M C a(p = if a.c then f(3.0) else 1.0); end M;
+    end P;
+    """
+    for model, name in [("P.C", "p"), ("P.M", "a.p")]:
+        flat = tree.flatten_class(parser.parse(src), model)
+        assert "P.f" in flat.functions
+        assert str(flat.symbols[name].value.expressions[0].operator) == "P.f"
+
+
 def test_builtin_enum_literals_are_enumeration_literals():
     """Builtin enum types (StateSelect) use EnumerationLiteral with ordinals."""
     ast_tree = ast.Tree()
