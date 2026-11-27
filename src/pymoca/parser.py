@@ -367,6 +367,27 @@ def _type_prefixes(ctx: ModelicaParser.Type_prefixContext) -> list[str]:
     return [child.getText() for child in ctx.getChildren()]  # type: ignore[attr-defined]
 
 
+_STRING_ESCAPES = {
+    "'": "'",
+    '"': '"',
+    "?": "?",
+    "\\": "\\",
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+}
+_STRING_ESCAPE_RE = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _unescape_string(text: str) -> str:
+    """Replace the escape sequences of a Modelica string literal, keep invalid ones (MLS 2.4.6)."""
+    return _STRING_ESCAPE_RE.sub(lambda m: _STRING_ESCAPES.get(m[1], m[0]), text)
+
+
 # noinspection PyPep8Naming
 class ASTListener(ModelicaListener):
     def __init__(self):
@@ -895,7 +916,7 @@ class ASTListener(ModelicaListener):
     def exitPrimary_string(self, ctx: ModelicaParser.Primary_stringContext):
         val = ctx.getText()
         assert val.startswith('"') and val.endswith('"')
-        self.ast[ctx] = ast.Primary(value=val[1:-1])
+        self.ast[ctx] = ast.Primary(value=_unescape_string(val[1:-1]))
 
     def exitPrimary_false(self, ctx: ModelicaParser.Primary_falseContext):
         self.ast[ctx] = ast.Primary(value=False)
@@ -1353,7 +1374,8 @@ class ASTListener(ModelicaListener):
         self.ast[ctx] = self.ast[ctx.string_comment()]
 
     def exitString_comment(self, ctx: ModelicaParser.String_commentContext):
-        self.ast[ctx] = ctx.getText()[1:-1]
+        strings = [s.getText() for s in ctx.getTokens(ModelicaParser.STRING)]  # type: ignore[attr-defined]
+        self.ast[ctx] = "".join(_unescape_string(s[1:-1]) for s in strings)
 
     # ANNOTATIONS ==========================================================
 

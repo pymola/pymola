@@ -274,6 +274,32 @@ def test_signed_expression():
     assert len(symbols["itest"].value.expressions[1].operands) == 1
 
 
+@pytest.mark.parametrize(
+    "escape, char",
+    [
+        ("\\'", "'"),
+        ('\\"', '"'),
+        ("\\?", "?"),
+        ("\\\\", "\\"),
+        ("\\a", "\a"),
+        ("\\b", "\b"),
+        ("\\f", "\f"),
+        ("\\n", "\n"),
+        ("\\r", "\r"),
+        ("\\t", "\t"),
+        ("\\v", "\v"),
+        ("\\q", "\\q"),
+    ],
+)
+def test_string_escapes(escape, char):
+    """String literals hold the characters their escape sequences denote (MLS 2.4.6)."""
+    src = f'model A parameter String s = "a{escape}b" "d{escape}d" + "e"; end A;'
+    symbol = parser.parse(src, bypass_cache=True).classes["A"].symbols["s"]
+    (arg,) = symbol.class_modification.arguments
+    assert arg.value.modifications[0].value == f"a{char}b"
+    assert symbol.comment == f"d{char}de"
+
+
 def test_unit_type():
     txt = """
         model A
