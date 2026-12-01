@@ -29,6 +29,19 @@ def aligned_indices(ref: ast.ComponentRef) -> list[list]:
     return align_groups(ref.indices, len(ast.split_name(ref.name)))
 
 
+def connector_groups(ref: ast.ComponentRef, sizes: list) -> list | None:
+    """Index groups of a ref with whole connector dimensions spelled out, None if partial."""
+    groups = aligned_indices(ref)
+    for k, group in enumerate(groups[:-1]):
+        if not sizes[k]:
+            continue
+        if all(i is None for i in group):
+            groups[k] = [None] * len(sizes[k])
+        elif len(group) != len(sizes[k]):
+            return None
+    return groups
+
+
 def part_subscripts(ref: ast.ComponentRef) -> tuple[tuple, ...]:
     """Subscripts of each name part of a flat ref: a literal value or the source text.
 
@@ -151,16 +164,15 @@ class ConnectionSets:
 
     def _elements(self, ref: ast.ComponentRef) -> list[ast.ComponentRef] | None:
         """Refs to each scalar connector of a member ref, row-major, None if not known."""
-        groups = aligned_indices(ref)
+        all_sizes = part_sizes(self._symbols, ref.name)
+        groups = connector_groups(ref, all_sizes)
+        if groups is None:
+            return None
         choices = []
-        for group, sizes in zip(groups[:-1], part_sizes(self._symbols, ref.name)):
+        for group, sizes in zip(groups[:-1], all_sizes):
             if not sizes:
                 choices.append([group])
                 continue
-            if all(i is None for i in group):
-                group = [None] * len(sizes)
-            if len(group) != len(sizes):
-                return None
             values = []
             for i, size in zip(group, sizes):
                 subscript_values = _subscript_values(i, size)

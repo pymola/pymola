@@ -4,8 +4,10 @@ Tests for tree.flatten_instance() / tree.flatten().
 """
 
 import copy
+import logging
 import os
 import pickle
+import re
 
 from conftest_parse import (
     MSL4_DIR,
@@ -18,7 +20,7 @@ from conftest_parse import (
 from pymoca import ast
 from pymoca import parser
 from pymoca import tree
-from pymoca.tree._connection_sets import part_subscripts
+from pymoca.tree._connection_sets import is_whole, part_subscripts, slice_values
 
 import pytest
 
@@ -2258,30 +2260,1262 @@ def test_conditional_component_removed():
     assert "y" in flat.symbols
 
 
-@pytest.mark.xfail(
-    raises=NotImplementedError,
-    reason="stream connectors and inStream() are not yet supported (MLS 15)",
-)
-def test_stream_connector_instream():
-    """Stream connector variables flatten and inStream() is expanded (MLS 15.2)."""
-    flat = _flatten_inline(
-        """
+def _subscript_str(sub):
+    if isinstance(sub, ast.Slice):
+        bounds = [sub.start, sub.stop]
+        if not (isinstance(sub.step, ast.Primary) and sub.step.value == 1):
+            bounds.insert(1, sub.step)
+        return ":".join("" if is_whole(b) else _subscript_str(b) for b in bounds)
+    return str(sub.value) if isinstance(sub, ast.Primary) else _expr_str(sub)
+
+
+def _expr_str(node):
+    """Compact infix string of a flat expression, whole-dimension subscripts omitted."""
+    if isinstance(node, ast.ComponentRef):
+        idx = [_subscript_str(i) for g in node.indices for i in g if not is_whole(i)]
+        return node.name + (f"[{', '.join(idx)}]" if idx else "")
+    if isinstance(node, ast.Primary):
+        return repr(node.value)
+    if isinstance(node, ast.Array):
+        return "{" + ", ".join(_expr_str(v) for v in node.values) + "}"
+    if isinstance(node, ast.IfExpression):
+        branches = " elseif ".join(
+            f"{_expr_str(c)} then {_expr_str(e)}" for c, e in zip(node.conditions, node.expressions)
+        )
+        return f"if {branches} else {_expr_str(node.expressions[-1])}"
+    if isinstance(node, ast.ForArray):
+        names = ", ".join(i.name for i in node.indices)
+        return f"{{{_expr_str(node.expression)} for {names}}}"
+    op = node.operator.name if isinstance(node.operator, ast.ComponentRef) else node.operator
+    if op in ("+", "-", "*", "/", "<", ">", "==") and len(node.operands) == 2:
+        left, right = node.operands
+        return f"({_expr_str(left)} {op} {_expr_str(right)})"
+    return f"{op}({', '.join(_expr_str(o) for o in node.operands)})"
+
+
+def _stream_equations(txt, model_name="M"):
+    """Map of each flat equation's left side to its right side, as strings."""
+    flat = _flatten_inline(_STREAM_CONNECTOR + txt, model_name)
+    eqs = {}
+    for eq in flat.equations:
+        if isinstance(eq, ast.Equation):
+            left = _expr_str(eq.left)
+            # Potential variables legitimately repeat, stream variables must not
+            assert "h_outflow" not in left or left not in eqs, f"Second equation for {left}"
+            eqs[left] = _expr_str(eq.right)
+    return eqs
+
+
+_STREAM_CONNECTOR = """
     connector FluidPort
         Real p;
         flow Real m_flow;
         stream Real h_outflow;
     end FluidPort;
+    model Pipe
+        FluidPort a, b;
+        Real h;
+    equation
+        a.h_outflow = h;
+        b.h_outflow = inStream(a.h_outflow);
+    end Pipe;
+"""
+
+
+def _pmax(x):
+    return f"max({x}, 1e-15)"
+
+
+def test_stream_connector_instream():
+    """Stream variables of connected outside connectors get the N=0, M=2 equations (MLS 15.2)."""
+    eqs = _stream_equations(
+        """
     model M
         FluidPort a, b;
         Real h_mix;
     equation
         connect(a, b);
         h_mix = inStream(a.h_outflow);
+    end M;"""
+    )
+    # inStream of an outside connector of the root model has no enclosing set
+    assert eqs["h_mix"] == "a.h_outflow"
+    assert eqs["a.h_outflow"] == "b.h_outflow"
+
+
+def test_stream_unconnected_outside_pair_single_equation(caplog):
+    """Outside connectors connected only to each other get one equality, not a mirrored pair."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model Sub
+        FluidPort a, b;
+    equation
+        connect(a, b);
+    end Sub;
+    model M
+        Sub s;
+    end M;"""
+        )
+    assert eqs["s.a.h_outflow"] == "s.b.h_outflow"
+    assert "s.b.h_outflow" not in eqs
+    assert "nothing is connected to them from outside" in caplog.text
+
+
+def test_stream_outside_pair_connected_from_outside(caplog):
+    """Outside connectors connected to each other, one also from outside, get mixing equations."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model Sub
+        FluidPort a, b;
+    equation
+        connect(a, b);
+    end Sub;
+    model M
+        Sub s;
+        Pipe q;
+    equation
+        connect(q.b, s.a);
+    end M;"""
+        )
+    assert eqs["s.a.h_outflow"] == "s.b.h_outflow"
+    assert eqs["s.b.h_outflow"] == "q.b.h_outflow"
+    assert "nothing is connected" not in caplog.text
+
+
+def test_stream_outside_pair_connected_in_if_equation(caplog):
+    """Outside connectors connected from outside only in an if-equation keep both equations."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model Sub
+        FluidPort a, b;
+    equation
+        connect(a, b);
+    end Sub;
+    model M
+        parameter Boolean use = true;
+        Sub s;
+        Pipe q, r;
+    equation
+        if use then
+            connect(q.b, s.a);
+            connect(s.b, r.a);
+        end if;
+    end M;"""
+        )
+    assert eqs["s.a.h_outflow"] == "inStream(s.b.h_outflow)"
+    assert eqs["s.b.h_outflow"] == "inStream(s.a.h_outflow)"
+    assert "nothing is connected" not in caplog.text
+
+
+def test_stream_inside_pair():
+    """inStream of one of two connected inside connectors is the other's stream (MLS 15.2)."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p1, p2;
+    equation
+        connect(p1.b, p2.a);
+    end M;"""
+    )
+    assert eqs["p1.b.h_outflow"] == "p1.a.h_outflow"
+    assert eqs["p2.b.h_outflow"] == "p1.b.h_outflow"
+
+
+def test_stream_inside_outside_one_to_one():
+    """An inside-outside pair passes inStream up a level, the outside stream down (MLS 15.2)."""
+    eqs = _stream_equations(
+        """
+    model Sub
+        FluidPort port;
+        Pipe p;
+    equation
+        connect(port, p.a);
+    end Sub;
+    model M
+        Sub s;
+        Pipe q;
+    equation
+        connect(q.b, s.port);
+    end M;"""
+    )
+    assert eqs["s.p.b.h_outflow"] == "q.b.h_outflow"
+    assert eqs["s.port.h_outflow"] == "s.p.a.h_outflow"
+
+
+def test_stream_three_way_mixing():
+    """Three connected inside connectors mix by their outgoing flows (MLS 15.2)."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p1, p2, p3;
+    equation
+        connect(p1.b, p2.a);
+        connect(p1.b, p3.a);
+    end M;"""
+    )
+    w1, w3 = _pmax("-(p1.b.m_flow)"), _pmax("-(p3.a.m_flow)")
+    assert eqs["p2.b.h_outflow"] == (
+        f"((({w1} * p1.b.h_outflow) + ({w3} * p3.a.h_outflow)) / ({w1} + {w3}))"
+    )
+
+
+def test_stream_mixing_with_outside_connector():
+    """An outside connector enters the mix with inStream, and gets its own mix (MLS 15.2)."""
+    eqs = _stream_equations(
+        """
+    model Sub
+        FluidPort port;
+        Pipe p1, p2;
+    equation
+        connect(port, p1.a);
+        connect(port, p2.a);
+    end Sub;
+    model M
+        Sub s;
+        Pipe q;
+    equation
+        connect(q.b, s.port);
+    end M;"""
+    )
+    w1, w2 = _pmax("-(s.p1.a.m_flow)"), _pmax("-(s.p2.a.m_flow)")
+    wc = _pmax("s.port.m_flow")
+    assert eqs["s.p1.b.h_outflow"] == (
+        f"((({w2} * s.p2.a.h_outflow) + ({wc} * q.b.h_outflow)) / ({w2} + {wc}))"
+    )
+    assert eqs["s.port.h_outflow"] == (
+        f"((({w1} * s.p1.a.h_outflow) + ({w2} * s.p2.a.h_outflow)) / ({w1} + {w2}))"
+    )
+
+
+_QUOTED_STREAM_CONNECTOR = """
+    connector 'Fluid.Port'
+        Real p;
+        flow Real 'm.flow';
+        stream Real 'h.out';
+    end 'Fluid.Port';
+    model 'Pi.pe'
+        'Fluid.Port' 'a.x', b;
+        Real h;
+    equation
+        'a.x'.'h.out' = h;
+        b.'h.out' = inStream('a.x'.'h.out');
+    end 'Pi.pe';
+"""
+
+
+def test_stream_quoted_names_with_dots():
+    """Quoted names with dots are single name parts in stream connectors (MLS 2.3.1, 15.2)."""
+    flat = _flatten_inline(
+        _QUOTED_STREAM_CONNECTOR
+        + """
+    model Sub
+        'Fluid.Port' 'po.rt';
+        'Pi.pe' 'p.1', 'p.2';
+    equation
+        connect('po.rt', 'p.1'.'a.x');
+        connect('po.rt', 'p.2'.'a.x');
+    end Sub;
+    model M
+        Sub 's.s';
+        'Pi.pe' q;
+    equation
+        connect(q.b, 's.s'.'po.rt');
     end M;""",
         "M",
     )
-    assert "a.h_outflow" in flat.symbols
-    assert "b.h_outflow" in flat.symbols
+    eqs = {_expr_str(eq.left): _expr_str(eq.right) for eq in flat.equations}
+    s = "'s.s'."
+    w1, w2 = _pmax(f"-({s}'p.1'.'a.x'.'m.flow')"), _pmax(f"-({s}'p.2'.'a.x'.'m.flow')")
+    wc = _pmax(f"{s}'po.rt'.'m.flow'")
+    assert eqs[f"{s}'p.1'.b.'h.out'"] == (
+        f"((({w2} * {s}'p.2'.'a.x'.'h.out') + ({wc} * q.b.'h.out')) / ({w2} + {wc}))"
+    )
+    assert eqs[f"{s}'po.rt'.'h.out'"] == (
+        f"((({w1} * {s}'p.1'.'a.x'.'h.out') + ({w2} * {s}'p.2'.'a.x'.'h.out')) / ({w1} + {w2}))"
+    )
+
+
+def test_stream_quoted_connector_array_elementwise():
+    """inStream on elements of a quoted connector array with dots expands per element."""
+    flat = _flatten_inline(
+        _QUOTED_STREAM_CONNECTOR
+        + """
+    model M
+        'Pi.pe' 'p.p'[2];
+        'Pi.pe' q;
+        Real h1;
+    equation
+        connect(q.b, 'p.p'[1].'a.x');
+        h1 = inStream('p.p'[2].'a.x'.'h.out');
+    end M;""",
+        "M",
+    )
+    eqs = {_expr_str(eq.left): _expr_str(eq.right) for eq in flat.equations}
+    assert eqs["'p.p'.b.'h.out'"] == "{q.b.'h.out', 'p.p'.'a.x'.'h.out'[2]}"
+    assert eqs["h1"] == "'p.p'.'a.x'.'h.out'[2]"
+
+
+def test_stream_actual_stream():
+    """actualStream selects inStream for flow into the connector (MLS 15.3)."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p1, p2;
+        Real h;
+    equation
+        connect(p1.b, p2.a);
+        h = actualStream(p2.a.h_outflow);
+    end M;"""
+    )
+    assert eqs["h"] == "if (p2.a.m_flow > 0) then p1.b.h_outflow else p2.a.h_outflow"
+
+
+def test_stream_record_variable():
+    """A stream record's elements are stream variables mixed by the connector's flow (MLS 4.4.2.2)."""
+    txt = """
+    record R
+        Real x;
+        Real y;
+    end R;
+    connector RPort
+        flow Real m_flow;
+        stream R r;
+    end RPort;
+    model P
+        RPort c;
+    end P;
+    model M
+        P p1, p2, p3;
+        Real x, y;
+    equation
+        connect(p1.c, p2.c);
+        connect(p1.c, p3.c);
+        x = inStream(p1.c.r.x);
+        y = actualStream(p3.c.r.y);
+    end M;"""
+    flat = _flatten_inline(txt, "M")
+    assert "stream" in flat.symbols["p1.c.r.x"].prefixes
+    eqs = _stream_equations(txt)
+    w1, w2 = _pmax("-(p1.c.m_flow)"), _pmax("-(p2.c.m_flow)")
+    w3 = _pmax("-(p3.c.m_flow)")
+    assert eqs["x"] == f"((({w2} * p2.c.r.x) + ({w3} * p3.c.r.x)) / ({w2} + {w3}))"
+    mix_y = f"((({w1} * p1.c.r.y) + ({w2} * p2.c.r.y)) / ({w1} + {w2}))"
+    assert eqs["y"] == f"if (p3.c.m_flow > 0) then {mix_y} else p3.c.r.y"
+
+
+def test_stream_unconnected():
+    """inStream of an unconnected inside connector is its own stream (MLS 15.2)."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p;
+    end M;"""
+    )
+    assert eqs["p.b.h_outflow"] == "p.a.h_outflow"
+
+
+def test_flatten_class_expand_connect_false():
+    """expand_connect=False keeps connect clauses and inStream unexpanded, members present."""
+    txt = (
+        _STREAM_CONNECTOR
+        + """
+    model M
+        Pipe p1, p2;
+    equation
+        connect(p1.b, p2.a);
+    end M;"""
+    )
+    flat = tree.flatten_class(parser.parse(txt), "M", expand_connect=False)
+    connects = [eq for eq in flat.equations if isinstance(eq, ast.ConnectClause)]
+    assert len(connects) == 1
+    assert {"p1.b.h_outflow", "p2.a.m_flow"} <= set(flat.symbols)
+    rights = [_expr_str(eq.right) for eq in flat.equations if isinstance(eq, ast.Equation)]
+    assert "inStream(p2.a.h_outflow)" in rights
+
+
+def test_stream_connector_array_elements():
+    """inStream finds the set of a connector array element by its literal subscript."""
+    eqs = _stream_equations(
+        """
+    model M
+        FluidPort c[2];
+        Pipe p;
+    equation
+        connect(c[1], p.a);
+    end M;"""
+    )
+    assert eqs["p.b.h_outflow"] == "c.h_outflow[1]"
+    assert eqs["c.h_outflow[1]"] == "p.a.h_outflow"
+
+
+def test_stream_array_variable():
+    """Stream operators on an array stream variable keep its subscript off the set and flow."""
+    flat = _flatten_inline(
+        """
+    connector XPort
+        flow Real m_flow;
+        stream Real X[2];
+    end XPort;
+    model XPipe
+        XPort a, b;
+    equation
+        b.X = inStream(a.X);
+    end XPipe;
+    model M
+        XPipe p1, p2, p3, q1, q2;
+        Real x1, x2, x3;
+    equation
+        connect(p1.b, p2.a);
+        connect(p1.b, p3.a);
+        connect(q1.b, q2.a);
+        x1 = inStream(q2.a.X[2]);
+        x2 = actualStream(q2.a.X[1]);
+        x3 = inStream(p2.a.X[1]);
+    end M;""",
+        "M",
+    )
+    eqs = {
+        _expr_str(eq.left): _expr_str(eq.right)
+        for eq in flat.equations
+        if isinstance(eq, ast.Equation)
+    }
+    assert eqs["q2.b.X"] == "q1.b.X"
+    assert eqs["x1"] == "q1.b.X[2]"
+    assert eqs["x2"] == "if (q2.a.m_flow > 0) then q1.b.X[1] else q2.a.X[1]"
+    w1, w3 = _pmax("-(p1.b.m_flow)"), _pmax("-(p3.a.m_flow)")
+    assert eqs["x3"] == f"((({w1} * p1.b.X[1]) + ({w3} * p3.a.X[1])) / ({w1} + {w3}))"
+
+
+def _for_body_equations(txt, model_name="M"):
+    """Equation strings in the bodies of the flat model's for-equations."""
+    flat = _flatten_inline(_STREAM_CONNECTOR + txt, model_name)
+    return [
+        f"{_expr_str(eq.left)} = {_expr_str(eq.right)}"
+        for for_eq in flat.equations
+        if isinstance(for_eq, ast.ForEquation)
+        for eq in for_eq.equations
+    ]
+
+
+def test_stream_connector_array_elementwise():
+    """inStream on connector array elements expands per element, unconnected ones to themselves."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p[2];
+        Pipe q;
+        parameter Integer n = 1;
+        Real h1, h2;
+    equation
+        connect(q.b, p[1].a);
+        h1 = inStream(p[2].a.h_outflow);
+        h2 = inStream(p[n].a.h_outflow);
+    end M;"""
+    )
+    assert eqs["p.b.h_outflow"] == "{q.b.h_outflow, p.a.h_outflow[2]}"
+    assert eqs["h1"] == "p.a.h_outflow[2]"
+    assert eqs["h2"] == "if (n == 1) then q.b.h_outflow else p.a.h_outflow[2]"
+
+
+def test_stream_operator_in_symbol_attribute():
+    """inStream in a start attribute expands like in an equation, on both flatten paths."""
+    txt = (
+        _STREAM_CONNECTOR
+        + """
+    model Mon
+        FluidPort a;
+        Real y(start = 1 + inStream(a.h_outflow));
+    equation
+        y = 0;
+    end Mon;
+    model M
+        Pipe p;
+        Mon m;
+    equation
+        connect(p.b, m.a);
+    end M;"""
+    )
+    ast_tree = parser.parse(txt)
+    flat = tree.flatten_class(ast_tree, "M")
+    assert _expr_str(flat.symbols["m.y"].start) == "(1 + p.b.h_outflow)"
+    for _ in range(2):
+        # Twice, so a mutated parsed AST would show up in the second run
+        flat_tree = tree.flatten(ast_tree, ast.ComponentRef.from_string("M"))
+        assert _expr_str(flat_tree.classes["M"].symbols["m.y"].start) == "(1 + p.b.h_outflow)"
+
+
+def test_stream_connector_array_range():
+    """inStream on a range of connector array elements expands to an array of the elements."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p[3];
+        Pipe q;
+        Real h2[2], h3[3];
+    equation
+        connect(q.b, p[1].a);
+        h2 = inStream(p[2:3].a.h_outflow);
+        h3 = inStream(p[:].a.h_outflow);
+    end M;"""
+    )
+    assert eqs["h2"] == "{p.a.h_outflow[2], p.a.h_outflow[3]}"
+    assert eqs["h3"] == "{q.b.h_outflow, p.a.h_outflow[2], p.a.h_outflow[3]}"
+
+
+def test_stream_connector_array_range_non_literal_unexpanded(caplog):
+    """inStream on a range with a non-literal bound stays unexpanded, with a warning."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model M
+        Pipe p[3];
+        parameter Integer n = 2;
+        Real h[n];
+    equation
+        h = inStream(p[1:n].a.h_outflow);
+    end M;"""
+        )
+    assert eqs["h"].startswith("inStream(")
+    assert "Stream operator on p.a.h_outflow left unexpanded" in caplog.text
+
+
+def test_stream_actual_stream_for_index():
+    """actualStream with a for-loop connector subscript selects the element by the index."""
+    body = _for_body_equations(
+        """
+    model M
+        Pipe p[2];
+        Pipe q;
+        Real h[2];
+    equation
+        connect(q.b, p[1].a);
+        for i in 1:2 loop
+            h[i] = actualStream(p[i].a.h_outflow);
+        end for;
+    end M;"""
+    )
+    assert body == [
+        "h[i] = if (i == 1) then"
+        " if (p.a.m_flow[1] > 0) then q.b.h_outflow else p.a.h_outflow[1]"
+        " else if (p.a.m_flow[2] > 0) then p.a.h_outflow[2] else p.a.h_outflow[2]"
+    ]
+
+
+def test_stream_connector_array_loop_subscript():
+    """Stream operators with a for-loop subscript on the connector array select its connections."""
+    body = _for_body_equations(
+        """
+    model Vessel
+        FluidPort ports[2];
+        Real hin[2];
+        Real H[2];
+    equation
+        ports.h_outflow = {1.0, 2.0};
+        for i in 1:2 loop
+            hin[i] = inStream(ports[i].h_outflow);
+            H[i] = ports[i].m_flow * actualStream(ports[i].h_outflow);
+        end for;
+    end Vessel;
+    model M
+        Vessel v;
+        Pipe p1, p2;
+    equation
+        connect(p1.b, v.ports[1]);
+        connect(p2.b, v.ports[2]);
+    end M;"""
+    )
+    assert body == [
+        "v.hin[i] = if (i == 1) then p1.b.h_outflow else p2.b.h_outflow",
+        "v.H[i] = (v.ports.m_flow[i] * if (i == 1) then"
+        " if (v.ports.m_flow[1] > 0) then p1.b.h_outflow else v.ports.h_outflow[1]"
+        " else if (v.ports.m_flow[2] > 0) then p2.b.h_outflow else v.ports.h_outflow[2])",
+    ]
+
+
+def test_stream_zero_size_connector_array():
+    """A stream operator on an element of a zero-size connector array expands to an empty array."""
+    body = _for_body_equations(
+        """
+    model M
+        Pipe p[0];
+        Real h[0];
+    equation
+        for i in 1:0 loop
+            h[i] = inStream(p[i].a.h_outflow);
+        end for;
+    end M;"""
+    )
+    assert body == ["h[i] = {}"]
+
+
+@pytest.mark.parametrize(
+    "start, stop, step, values",
+    [(None, None, 1, [1, 2, 3]), (2, 3, 1, [2, 3]), (3, 1, -1, [3, 2, 1]), (1, 3, 2, [1, 3])],
+)
+def test_slice_values(start, stop, step, values):
+    """Element values of a literal slice of a size-3 dimension, including negative steps."""
+    subscript = ast.Slice(
+        start=ast.Primary(value=start), stop=ast.Primary(value=stop), step=ast.Primary(value=step)
+    )
+    assert slice_values(subscript, 3) == values
+
+
+def test_stream_array_connected_element(caplog):
+    """inStream() of an element of a connector array connected as a whole is expanded."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model M
+        FluidPort c[2];
+        Pipe p[2];
+        Real h;
+    equation
+        connect(c, p.a);
+        h = inStream(p[1].a.h_outflow);
+    end M;"""
+        )
+    assert eqs["p.b.h_outflow"] == "{c.h_outflow[1], c.h_outflow[2]}"
+    assert eqs["h"] == "c.h_outflow[1]"
+    assert eqs["c.h_outflow[2]"] == "p.a.h_outflow[2]"
+    assert "left unexpanded" not in caplog.text
+
+
+def test_stream_array_connected_whole_and_element(caplog):
+    """inStream() of a connector in two connected slices mixes the members of both."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model Sub
+        FluidPort ports[2];
+        Real h1;
+    equation
+        h1 = inStream(ports[1].h_outflow);
+        ports.h_outflow = {1, 2};
+    end Sub;
+    model M
+        Sub s;
+        Pipe q[2], r;
+        Real hr;
+    equation
+        connect(q.b, s.ports);
+        connect(r.b, s.ports[1]);
+        hr = inStream(r.b.h_outflow);
+    end M;"""
+        )
+    q1 = "(max(-(q.b.m_flow[1]), 1e-15) * q.b.h_outflow[1])"
+    assert eqs["s.h1"] == (
+        f"(({q1} + (max(-(r.b.m_flow), 1e-15) * r.b.h_outflow))"
+        " / (max(-(q.b.m_flow[1]), 1e-15) + max(-(r.b.m_flow), 1e-15)))"
+    )
+    assert eqs["hr"] == (
+        f"(({q1} + (max(-(s.ports.m_flow[1]), 1e-15) * s.ports.h_outflow[1]))"
+        " / (max(-(q.b.m_flow[1]), 1e-15) + max(-(s.ports.m_flow[1]), 1e-15)))"
+    )
+    assert "left unexpanded" not in caplog.text
+
+
+def test_stream_connector_array_slice_connect(caplog):
+    """A connect of literal slices pairs the stream connectors element-wise (MLS 9.2, 15.2)."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model Vol
+        FluidPort ports[1];
+        Real hin;
+    equation
+        ports[1].h_outflow = 1.0;
+        hin = inStream(ports[1].h_outflow);
+    end Vol;
+    model Str
+        FluidPort fluidPort[3];
+        Real h[3];
+    equation
+        fluidPort.h_outflow = {1.0, 2.0, 3.0};
+        h = inStream(fluidPort.h_outflow);
+    end Str;
+    model M
+        Vol vol[2];
+        Str str;
+        Pipe q;
+    equation
+        connect(vol[1:2].ports[1], str.fluidPort[2:3]);
+        connect(q.b, str.fluidPort[1]);
+    end M;"""
+        )
+    assert eqs["vol.hin"] == "{str.fluidPort.h_outflow[2], str.fluidPort.h_outflow[3]}"
+    assert eqs["str.h"] == "{q.b.h_outflow, vol.ports.h_outflow[1, 1], vol.ports.h_outflow[2, 1]}"
+    assert "left unexpanded" not in caplog.text
+
+
+def test_stream_connect_in_for_equation_unexpanded():
+    """Only stream operators on connectors in for-equation connects stay unexpanded."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p[2];
+        Pipe q1, q2;
+        Real h;
+    equation
+        connect(q1.b, q2.a);
+        for i in 1:1 loop
+            connect(p[i].b, p[i + 1].a);
+        end for;
+        h = inStream(p[1].b.h_outflow);
+    end M;"""
+    )
+    assert eqs["h"] == "inStream(p.b.h_outflow[1])"
+    assert eqs["q2.b.h_outflow"] == "q1.b.h_outflow"
+
+
+def test_stream_connect_in_if_equation_unexpanded():
+    """Stream operators on connectors in if-equation connects stay unexpanded."""
+    eqs = _stream_equations(
+        """
+    model M
+        parameter Boolean b = true;
+        Pipe p1, p2;
+        Pipe q1, q2;
+    equation
+        connect(q1.b, q2.a);
+        if b then
+            connect(p1.b, p2.a);
+        end if;
+    end M;"""
+    )
+    assert eqs["p2.b.h_outflow"] == "inStream(p2.a.h_outflow)"
+    assert eqs["q2.b.h_outflow"] == "q1.b.h_outflow"
+
+
+@pytest.mark.parametrize(
+    "flows, found", [("", 0), ("flow Real m1, m2;", 2)], ids=["no_flow", "two_flows"]
+)
+def test_stream_connector_without_flow(flows, found):
+    """A connector with a stream variable must have exactly one flow variable (MLS 15.1)."""
+    with pytest.raises(
+        tree.ModelicaSemanticError,
+        match=f"Connector a1.c with a stream variable must have exactly one flow variable,"
+        f" found {found}",
+    ):
+        _flatten_inline(
+            f"""
+        connector C
+            Real p;
+            {flows}
+            stream Real h;
+        end C;
+        model A
+            C c;
+        end A;
+        model M
+            A a1, a2;
+        equation
+            connect(a1.c, a2.c);
+        end M;""",
+            "M",
+        )
+
+
+def test_stream_unconnected_connector_without_flow():
+    """An unconnected connector with a stream variable but no flow variable raises (MLS 15.1)."""
+    with pytest.raises(
+        tree.ModelicaSemanticError,
+        match="Connector a.c with a stream variable must have exactly one flow variable, found 0",
+    ):
+        _flatten_inline(
+            """
+        connector C
+            Real p;
+            stream Real h;
+        end C;
+        model A
+            C c;
+        end A;
+        model M
+            A a;
+        end M;""",
+            "M",
+        )
+
+
+@pytest.mark.parametrize("flows", ["", "flow Real f = 1.0;"], ids=["no_flow", "with_flow"])
+def test_stream_outside_connector(flows):
+    """The stream prefix is only allowed in a connector declaration (MLS 15.1)."""
+    with pytest.raises(tree.ModelicaSemanticError, match="Stream variable h is not in a connector"):
+        _flatten_inline(
+            f"""
+        model M
+            {flows}
+            stream Real h = 2.0;
+            Real x = inStream(h);
+        end M;""",
+            "M",
+        )
+
+
+@pytest.mark.parametrize("flows", ["", "flow Real f;"], ids=["no_flow", "with_flow"])
+def test_stream_in_model_component(flows):
+    """A stream variable in a non-connector component is rejected (MLS 15.1)."""
+    with pytest.raises(
+        tree.ModelicaSemanticError, match="Stream variable a.h is not in a connector"
+    ):
+        _flatten_inline(
+            f"""
+        model A
+            {flows}
+            stream Real h;
+        end A;
+        model M
+            A a;
+        end M;""",
+            "M",
+        )
+
+
+@pytest.mark.parametrize("dims", ["", "[3]"], ids=["scalar", "array"])
+def test_stream_connector_with_nonscalar_flow(dims):
+    """The flow variable of a connector with a stream variable must be a scalar (MLS 15.1)."""
+    with pytest.raises(
+        tree.ModelicaSemanticError,
+        match="Flow variable a.c.m of a connector with a stream variable must be a scalar",
+    ):
+        _flatten_inline(
+            f"""
+        connector C
+            Real p;
+            flow Real m[2];
+            stream Real h;
+        end C;
+        model A
+            C c;
+        end A;
+        model M
+            A a{dims};
+        end M;""",
+            "M",
+        )
+
+
+@pytest.mark.parametrize(
+    "flow_type, stream_type, message",
+    [
+        (
+            "Integer",
+            "Real",
+            "Flow variable c.m of a connector with a stream variable must be a scalar subtype",
+        ),
+        ("Real", "Integer", "Stream variable c.h must be a subtype of Real"),
+    ],
+    ids=["flow", "stream"],
+)
+def test_stream_connector_with_nonreal_variable(flow_type, stream_type, message):
+    """Flow and stream variables of a stream connector must be subtypes of Real (MLS 15.1, 4.4.2.2)."""
+    with pytest.raises(tree.ModelicaSemanticError, match=message):
+        _flatten_inline(
+            f"""
+        connector C
+            Real p;
+            flow {flow_type} m;
+            stream {stream_type} h;
+        end C;
+        model M
+            C c;
+        end M;""",
+            "M",
+        )
+
+
+@pytest.mark.parametrize(
+    "call, message",
+    [
+        ("inStream(x)", "Argument x of inStream() is not a stream variable"),
+        ("actualStream(p.a.m_flow)", "Argument p.a.m_flow of actualStream() is not a stream"),
+        ("inStream(2 * p.a.h_outflow)", "Argument of inStream() must be a component reference"),
+        ("inStream()", "inStream() takes exactly one positional argument"),
+        ("inStream(p.a.h_outflow, 1)", "inStream() takes exactly one positional argument"),
+        ("actualStream(p.a.h_outflow, p.a.h_outflow)", "actualStream() takes exactly one"),
+        ("inStream(v=p.a.h_outflow)", "inStream() takes exactly one positional argument"),
+    ],
+    ids=["not_connector", "flow_variable", "expression", "none", "two", "two_actual", "named"],
+)
+def test_stream_operator_invalid_argument(call, message):
+    """inStream() and actualStream() take one stream variable argument (MLS 15.2, 15.3)."""
+    with pytest.raises(tree.ModelicaSemanticError, match=re.escape(message)):
+        _stream_equations(
+            f"""
+    model M
+        Pipe p;
+        Real x, h;
+    equation
+        x = 1;
+        h = {call};
+    end M;"""
+        )
+
+
+def test_stream_operator_argument_not_stream_variable_without_streams():
+    """A stream operator in a model without stream variables still raises (MLS 15.2)."""
+    with pytest.raises(tree.ModelicaSemanticError, match=re.escape("Argument x of inStream()")):
+        _flatten_inline("model M Real x, y; equation x = 1; y = inStream(x); end M;", "M")
+
+
+def test_stream_partial_subscript_of_matrix_unexpanded(caplog):
+    """inStream on a row of a connector matrix stays unexpanded, with a warning."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model M
+        Pipe p[2, 2];
+        Pipe q;
+        Real h[2];
+    equation
+        connect(q.b, p[1, 1].a);
+        h = inStream(p[1].a.h_outflow);
+    end M;"""
+        )
+    assert eqs["h"] == "inStream(p.a.h_outflow[1])"
+    assert "Stream operator on p.a.h_outflow left unexpanded" in caplog.text
+
+
+def test_stream_partial_subscript_in_connect_unexpanded(caplog):
+    """inStream on an element of a connector matrix connected by row stays unexpanded."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model Sub
+        FluidPort ports[2, 2];
+        Real h;
+    equation
+        h = inStream(ports[1, 1].h_outflow);
+        ports.h_outflow = {{1, 2}, {3, 4}};
+    end Sub;
+    model M
+        Sub s;
+        Pipe p[2];
+    equation
+        connect(s.ports[1], p.a);
+    end M;"""
+        )
+    assert eqs["s.h"].startswith("inStream(")
+    assert "Stream operator on s.ports.h_outflow left unexpanded" in caplog.text
+
+
+def test_stream_expression_subscript_of_size_one_array():
+    """An expression subscript of a size-one connector array selects the only element."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p[1];
+        Pipe q;
+        parameter Integer n = 1;
+        Real h;
+    equation
+        connect(q.b, p[1].a);
+        h = inStream(p[n].a.h_outflow);
+    end M;"""
+    )
+    assert eqs["h"] == "q.b.h_outflow"
+
+
+def test_stream_connector_connected_to_itself():
+    """A connector connected only to itself mixes to its own stream, with no outside equation."""
+    eqs = _stream_equations(
+        """
+    model M
+        Pipe p;
+        FluidPort c;
+    equation
+        connect(p.a, p.a);
+        connect(c, c);
+    end M;"""
+    )
+    assert eqs["p.b.h_outflow"] == "p.a.h_outflow"
+    assert "c.h_outflow" not in eqs
+
+
+def test_stream_incomplete_set_has_no_outside_equation(caplog):
+    """An outside connector in a set with a for-equation connect gets no stream equation."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model M
+        FluidPort c;
+        Pipe p[2];
+    equation
+        connect(c, p[1].a);
+        for i in 1:1 loop
+            connect(p[i].b, p[i + 1].a);
+        end for;
+    end M;"""
+        )
+    assert "c.h_outflow" not in eqs
+    assert "Stream equation for c.h_outflow not generated" in caplog.text
+
+
+def test_stream_outside_connector_only_in_if_equation_connect(caplog):
+    """An outside connector connected only in an if-equation gets a warning, not an equation.
+
+    Its set as an inside connector one level up is complete (MLS 9.2).
+    """
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model Sub
+        parameter Boolean use = true;
+        FluidPort port;
+        Pipe pipe;
+    equation
+        if use then
+            connect(port, pipe.a);
+        end if;
+    end Sub;
+    model M
+        Sub sub;
+        Pipe src;
+    equation
+        connect(src.a, sub.port);
+    end M;"""
+        )
+    assert "sub.port.h_outflow" not in eqs
+    assert "Stream equation for sub.port.h_outflow not generated" in caplog.text
+    assert eqs["src.b.h_outflow"] == "sub.port.h_outflow"
+    assert eqs["sub.pipe.b.h_outflow"] == "inStream(sub.pipe.a.h_outflow)"
+    assert "Stream operator on sub.pipe.a.h_outflow left unexpanded" in caplog.text
+    assert "Stream operator on src.a.h_outflow" not in caplog.text
+
+
+def test_stream_outside_hierarchical_connector_only_in_if_equation_connect(caplog):
+    """A stream sub-connector of an outside connector connected in an if-equation gets a warning."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    connector Bus
+        FluidPort f;
+    end Bus;
+    model BusPipe
+        Bus a, b;
+    equation
+        a.f.h_outflow = 1;
+        b.f.h_outflow = inStream(a.f.h_outflow);
+    end BusPipe;
+    model Sub
+        parameter Boolean use = true;
+        Bus port;
+        FluidPort q;
+        BusPipe pipe;
+        Pipe r;
+    equation
+        if use then
+            connect(port, pipe.a);
+        end if;
+        connect(q, r.a);
+    end Sub;
+    model M
+        Sub sub;
+        BusPipe src;
+        Pipe s;
+    equation
+        connect(src.b, sub.port);
+        connect(s.b, sub.q);
+    end M;"""
+        )
+    assert "sub.port.f.h_outflow" not in eqs
+    assert "Stream equation for sub.port.f.h_outflow not generated" in caplog.text
+    assert eqs["sub.q.h_outflow"] == "sub.r.a.h_outflow"
+    assert "Stream equation for sub.q.h_outflow" not in caplog.text
+    assert "Stream equation for src.b.f.h_outflow" not in caplog.text
+
+
+def test_stream_root_outside_connector_in_if_equation_connect(caplog):
+    """A root connector also connected in an if-equation leaves its outside set incomplete."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model M
+        parameter Boolean use = true;
+        FluidPort port;
+        Pipe pipe, r;
+    equation
+        connect(port, r.a);
+        if use then
+            connect(port, pipe.a);
+        end if;
+    end M;"""
+        )
+    assert eqs["r.b.h_outflow"] == "inStream(r.a.h_outflow)"
+    assert "port.h_outflow" not in eqs
+    assert "Stream operator on r.a.h_outflow left unexpanded" in caplog.text
+
+
+def test_stream_outside_array_overlapping_connects(caplog):
+    """Overlapping connects of a connector array of the model leave the sets incomplete."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            """
+    model M
+        FluidPort ports[2];
+        Pipe p, r;
+        parameter Integer k = 1;
+    equation
+        connect(ports[k], p.a);
+        connect(ports[1], r.a);
+    end M;"""
+        )
+    assert not [left for left in eqs if "ports.h_outflow" in left]
+    assert eqs["p.b.h_outflow"] == "inStream(p.a.h_outflow)"
+    assert "Stream operator on p.a.h_outflow left unexpanded" in caplog.text
+    assert "Stream equation for ports.h_outflow not generated" in caplog.text
+
+
+_SYMBOLIC_SIZE_PORTS = """
+    model Sub
+        parameter Integer m = 1;
+        parameter Integer n = m + 1;
+        FluidPort ports[n];
+    end Sub;
+"""
+
+
+def test_stream_array_valued_members_mixing_unexpanded(caplog):
+    """A set of 3 or more with a member not split into scalar connectors has no mix."""
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        eqs = _stream_equations(
+            _SYMBOLIC_SIZE_PORTS
+            + """
+    model M
+        parameter Integer m = 1;
+        parameter Integer n = m + 1;
+        Sub s;
+        Pipe p[n], q[n];
+        Real hp[n];
+    equation
+        connect(s.ports, p.a);
+        connect(s.ports, q.a);
+        hp = inStream(p.a.h_outflow);
+    end M;"""
+        )
+    assert eqs["hp"] == "inStream(p.a.h_outflow)"
+    assert "Stream operator on p.a.h_outflow left unexpanded" in caplog.text
+
+
+def test_stream_array_valued_members_pair():
+    """A pair of members not split into scalar connectors still expands element-wise."""
+    eqs = _stream_equations(
+        _SYMBOLIC_SIZE_PORTS
+        + """
+    model M
+        parameter Integer m = 1;
+        parameter Integer n = m + 1;
+        Sub s;
+        Pipe p[n];
+        Real hp[n];
+    equation
+        connect(s.ports, p.a);
+        hp = inStream(p.a.h_outflow);
+    end M;"""
+    )
+    assert eqs["hp"] == "s.ports.h_outflow"
+
+
+def test_stream_operators_nested_in_equations_and_statements():
+    """Stream operators expand in equation sides, if-equations, calls, and algorithm statements."""
+    flat = _flatten_inline(
+        _STREAM_CONNECTOR
+        + """
+    function f
+        input Real u;
+        output Real y;
+    algorithm
+        y := u;
+    end f;
+    model M
+        Pipe p[2];
+        Pipe q;
+        parameter Boolean b = true;
+        Real x(start = 1);
+        Real h1, h2[2], h3[2], h4, h5, h6, h7, h8, h9;
+    equation
+        connect(q.b, p[1].a);
+        der(x) = -x;
+        inStream(p[2].a.h_outflow) = h7;
+        if inStream(p[1].a.h_outflow) > 0 then
+            h8 = inStream(p[1].a.h_outflow);
+        else
+            h8 = 2 * inStream(p[2].a.h_outflow);
+        end if;
+        h9 = if inStream(p[2].a.h_outflow) > 0 then 1 else 2;
+        h6 = noEvent(f(inStream(p[1].a.h_outflow)));
+        h1 = if b then inStream(p[1].a.h_outflow) else 0;
+        h2 = {inStream(p[1].a.h_outflow), 0};
+        h3 = {inStream(p[i].a.h_outflow) for i in 1:2};
+        assert(inStream(p[2].a.h_outflow) > -1, "negative");
+    algorithm
+        h4 := 0;
+        for i in 1:2 loop
+            h4 := h4 + inStream(p[i].a.h_outflow);
+        end for;
+        h5 := 0;
+        while h5 < inStream(p[1].a.h_outflow) loop
+            h5 := h5 + 1;
+        end while;
+    end M;""",
+        "M",
+    )
+    eqs = {
+        _expr_str(eq.left): _expr_str(eq.right)
+        for eq in flat.equations
+        if isinstance(eq, ast.Equation)
+    }
+    assert eqs["der(x)"] == "-(x)"
+    assert eqs["p.a.h_outflow[2]"] == "h7"
+    (if_eq,) = [eq for eq in flat.equations if isinstance(eq, ast.IfEquation)]
+    assert [_expr_str(c) for c in if_eq.conditions[:-1]] == ["(q.b.h_outflow > 0)"]
+    assert [[_expr_str(eq.right) for eq in block] for block in if_eq.blocks] == [
+        ["q.b.h_outflow"],
+        ["(2 * p.a.h_outflow[2])"],
+    ]
+    assert eqs["h9"] == "if (p.a.h_outflow[2] > 0) then 1 else 2"
+    assert eqs["h6"] == "noEvent(f(q.b.h_outflow))"
+    assert eqs["h1"] == "if b then q.b.h_outflow else 0"
+    assert eqs["h2"] == "{q.b.h_outflow, 0}"
+    assert eqs["h3"] == "{if (i == 1) then q.b.h_outflow else p.a.h_outflow[2] for i}"
+    (assertion,) = [eq for eq in flat.equations if isinstance(eq, ast.Function)]
+    assert _expr_str(assertion.arguments[0]) == "(p.a.h_outflow[2] > -(1))"
+    for_stmt, while_stmt = flat.statements[1], flat.statements[3]
+    assert isinstance(for_stmt, ast.ForStatement)
+    assert isinstance(while_stmt, ast.WhileStatement)
+    assert _expr_str(for_stmt.statements[0].right) == (
+        "(h4 + if (i == 1) then q.b.h_outflow else p.a.h_outflow[2])"
+    )
+    assert _expr_str(while_stmt.condition) == "(h5 < q.b.h_outflow)"
+
+
+def test_stream_operators_nested_in_symbol_attributes():
+    """Stream operators expand inside expressions, arrays, and array constructors in attributes."""
+    flat = _flatten_inline(
+        _STREAM_CONNECTOR
+        + """
+    model M
+        Pipe p[2];
+        Pipe q;
+        Real y1(start = 1 + inStream(p[1].a.h_outflow));
+        Real y2[2](start = {inStream(p[1].a.h_outflow), 0});
+        Real y3[2](start = {inStream(p[i].a.h_outflow) for i in 1:2});
+    equation
+        connect(q.b, p[1].a);
+        y1 = 0;
+        y2 = {0, 0};
+        y3 = {0, 0};
+    end M;""",
+        "M",
+    )
+    assert _expr_str(flat.symbols["y1"].start) == "(1 + q.b.h_outflow)"
+    assert _expr_str(flat.symbols["y2"].start) == "{q.b.h_outflow, 0}"
+    assert _expr_str(flat.symbols["y3"].start) == (
+        "{if (i == 1) then q.b.h_outflow else p.a.h_outflow[2] for i}"
+    )
 
 
 @pytest.mark.xfail(reason="operator record overload resolution is not yet implemented (MLS 14)")

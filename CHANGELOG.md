@@ -18,6 +18,8 @@ or `0.12.0rc1` needs a `## 0.12.0` heading.
 
 ## NEXT RELEASE
 
+Pymoca now supports stream connectors (MLS chapter 15): `inStream()` and `actualStream()` are expanded during flattening, also on connector array elements selected by a literal, range, or for-loop subscript. With this, 582 of the 628 example models in Modelica Standard Library 4.0.x flatten without error, and every remaining failure is due to `ExternalObject`, which is not yet supported. The operators are still left unexpanded, with a warning, on connectors used as inside connectors in connects inside for- or if-equations, and where a connect subscript or a range bound is not a literal, or a connector array size is not a literal or a parameter with a literal value. Such models flatten but fail in the backends.
+
 Connect references are now checked as MLS sections 9.1 and 9.3 require. This breaks models that 0.12 accepted: connecting a component that is not a connector, such as a plain `input Real u`, now raises `ModelicaSemanticError`. Declare it with a connector type instead, such as `connector RealInput = input Real`. A connect reference to an unknown name now raises `NameLookupError` instead of `KeyError`, and a connect to an undeclared member of an expandable connector raises `NotImplementedError`.
 
 ## 0.12.0
