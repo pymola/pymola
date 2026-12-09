@@ -740,6 +740,8 @@ class ExternalClause(Node):
         self.external_name: str | None = None
         self.arguments: list[Expression | Primary | ComponentRef | Array] = []
         self.annotation: ClassModification | None = None
+        # Set by flattening from the annotation
+        self.array_layout: str | None = None
         super().__init__(**kwargs)
 
     def __repr__(self):

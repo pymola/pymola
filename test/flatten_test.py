@@ -1453,6 +1453,52 @@ def test_external_default_array_output():
     assert _external_call(flat.functions["P.g"]) == ("g", "y", ["a"])
 
 
+def test_external_array_layout():
+    """The arrayLayout annotation defaults by language, an invalid value fails (MLS 12.9.1.2)."""
+    src = """
+    package P
+      function c input Real x; output Real y; external "C"; end c;
+      function c99 input Real x; output Real y; external "C99"; end c99;
+      function f input Real x; output Real y; external "FORTRAN 77"; end f;
+      function cm
+        input Real x; output Real y;
+      external "C" annotation(arrayLayout = "columnMajor");
+      end cm;
+      function fie
+        input Real[:, :] a; output Real b;
+      external;
+      annotation(arrayLayout = "columnMajor");
+      end fie;
+      function bad
+        input Real x; output Real y;
+      external "C" annotation(arrayLayout = "diagonal");
+      end bad;
+      function badClass
+        input Real x; output Real y;
+      external "C";
+      annotation(arrayLayout = "diagonal");
+      end badClass;
+      model M
+        Real a = c(1); Real b = c99(1); Real d = f(1); Real e = cm(1); Real g = fie({{1}});
+      end M;
+      model Bad Real y = bad(1); end Bad;
+      model BadClass Real y = badClass(1); end BadClass;
+    end P;
+    """
+    flat = tree.flatten_class(parser.parse(src), "P.M")
+    layouts = {name: func.external.array_layout for name, func in flat.functions.items()}
+    assert layouts == {
+        "P.c": "rowMajor",
+        "P.c99": "rowMajor",
+        "P.f": "columnMajor",
+        "P.cm": "columnMajor",
+        "P.fie": "columnMajor",
+    }
+    for function, model in (("bad", "Bad"), ("badClass", "BadClass")):
+        with pytest.raises(tree.ModelicaSemanticError, match=f"P.{function} must be"):
+            tree.flatten_class(parser.parse(src), f"P.{model}")
+
+
 def _function_binding_test_function():
     flat_tree = tree.flatten(
         parse_model_files("FunctionBinding.mo"),

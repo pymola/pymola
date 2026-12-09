@@ -1091,6 +1091,9 @@ def _flatten_external_clause(instance: InstanceClass, flat_func: InstanceClass) 
                 ast.ComponentRef, _rewrite_operand(external.output, declaring, ctx)
             )
         _rewrite_operand_list(external.arguments, declaring, ctx)
+    external.array_layout = _array_layout(
+        external, cast(ast.Class, declaring.ast_ref), flat_func.full_instance_name
+    )
     flat_func.external = external
 
 
@@ -1150,6 +1153,22 @@ def _check_external_call(
                 f"External call of {name} has invalid argument {i}: arguments must be declared"
                 " component references, scalar constants or size of a constant dimension"
             )
+
+
+def _array_layout(external: ast.ExternalClause, declaring: ast.Class, name: str) -> str:
+    """Return the arrayLayout of an external function or its language default (MLS 12.9.1.2)."""
+    for annotation in (declaring.annotation, external.annotation):
+        for arg in annotation.arguments if annotation is not None else []:
+            mod = arg.value
+            if not isinstance(mod, ast.ElementModification) or str(mod.component) != "arrayLayout":
+                continue
+            value = mod.modifications[0] if mod.modifications else None
+            if isinstance(value, ast.Primary) and value.value in ("rowMajor", "columnMajor"):
+                return value.value
+            raise ModelicaSemanticError(
+                f'arrayLayout of {name} must be "rowMajor" or "columnMajor"'
+            )
+    return "columnMajor" if external.language == "FORTRAN 77" else "rowMajor"
 
 
 def _set_default_external_call(external: ast.ExternalClause, instance: InstanceClass) -> None:
