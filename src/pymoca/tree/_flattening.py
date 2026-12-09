@@ -271,6 +271,8 @@ def _flatten_instance(
             outer_variability = next(
                 (p for p in _VARIABILITY_ORDER if p in flat_symbol.prefixes), None
             )
+            # flow of a record component applies to its elements (MLS 4.4.2.2)
+            outer_connector_prefixes = [p for p in ("flow",) if p in flat_symbol.prefixes]
             for sym_name in new_sym_names:
                 if sym_name == flat_name:
                     # A collapsed builtin leaf has no array-ness of its own
@@ -282,6 +284,12 @@ def _flatten_instance(
                     # the most restrictive variability wins (MLS 4.4.4.1).
                     if outer_variability is not None:
                         _apply_outer_variability(sym, outer_variability)
+                    # Parameters and constants are not connected (MLS 9.3)
+                    if "parameter" in sym.prefixes or "constant" in sym.prefixes:
+                        continue
+                    for pfx in outer_connector_prefixes:
+                        if pfx not in sym.prefixes:
+                            sym.prefixes.insert(0, pfx)
 
             # Propagate outer symbol prefixes and replaceable to the leaf builtin symbol
             inner_sym = flat_class.symbols.get(flat_name)

@@ -825,6 +825,36 @@ def test_connect_subconnector_of_outside_connector_flow_sign():
     assert negated == {"op.pin.i"}
 
 
+@pytest.mark.parametrize("record_kind", ["record", "operator record"])
+def test_flow_record_variable(record_kind):
+    """A flow record's non-parameter elements are flow variables summed to zero (MLS 4.4.2.2)."""
+    flat = _flatten_inline(
+        f"""
+    {record_kind} R
+        Real x;
+        Real y;
+        parameter Real p = 1;
+        constant Real k = 2;
+    end R;
+    connector C
+        Real e;
+        flow R f;
+    end C;
+    model M
+        C a, b;
+    equation
+        connect(a, b);
+    end M;""",
+        "M",
+    )
+    assert "flow" in flat.symbols["a.f.y"].prefixes
+    assert "flow" not in flat.symbols["a.f.p"].prefixes
+    assert any(_is_flow_sum_equation(eq, {"a.f.y", "b.f.y"}) for eq in flat.equations)
+    refs = set()
+    _collect_component_ref_names(flat.equations, refs)
+    assert not {"a.f.p", "b.f.p", "a.f.k", "b.f.k"} & refs
+
+
 def test_connection_sets_of_overlapping_connector_slices():
     """A connector in two connected slices of a nested connector array joins both sets."""
     flat = _flatten_inline(
