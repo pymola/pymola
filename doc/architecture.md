@@ -703,6 +703,11 @@ Not implemented:
 - Record arguments of an external function (MLS 12.9.1.3). The flat function holds only
   the fields of a record formal, such as `r.a`, not the formal `r` that the external call
   passes, so a backend cannot build the struct
+- `SourceDirectory` is not recorded, and platform subdirectories of `LibraryDirectory`
+  such as `linux64` or `win64` are left to backends (MLS 12.9.4)
+- Percent-encoded characters in `modelica://` URIs are not decoded (MLS 13.5)
+- A file whose `within` clause does not match its directories records no resource
+  directory, so its `modelica://` URIs stay unresolved, with a warning (MLS 13.4)
 
 ## TODO / WIP / Stubs
 

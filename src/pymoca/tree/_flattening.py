@@ -12,6 +12,8 @@ from __future__ import annotations
 import copy
 import math
 import operator
+import os
+import re
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, replace
@@ -1091,6 +1093,9 @@ def _flatten_external_clause(instance: InstanceClass, flat_func: InstanceClass) 
                 ast.ComponentRef, _rewrite_operand(external.output, declaring, ctx)
             )
         _rewrite_operand_list(external.arguments, declaring, ctx)
+    external.resources = _external_resources(
+        external.annotation, cast(ast.Class, declaring.ast_ref)
+    )
     external.array_layout = _array_layout(
         external, cast(ast.Class, declaring.ast_ref), flat_func.full_instance_name
     )
@@ -1155,6 +1160,43 @@ def _check_external_call(
             )
 
 
+_RESOURCE_ANNOTATIONS = {
+    "Include": "includes",
+    "IncludeDirectory": "include_dirs",
+    "Library": "libraries",
+    "LibraryDirectory": "library_dirs",
+}
+
+
+def _external_resources(
+    annotation: ast.ClassModification | None, declaring: ast.Class
+) -> ast.ExternalResources:
+    """Normalize the resource annotations of an external clause (MLS 12.9.4)."""
+    resources = ast.ExternalResources()
+    for arg in annotation.arguments if annotation is not None else []:
+        mod = arg.value
+        if not isinstance(mod, ast.ElementModification) or not mod.modifications:
+            continue
+        field = _RESOURCE_ANNOTATIONS.get(str(mod.component))
+        if field is None:
+            continue
+        value = mod.modifications[0]
+        items = value.values if isinstance(value, ast.Array) else [value]
+        strings = [
+            i.value for i in items if isinstance(i, ast.Primary) and isinstance(i.value, str)
+        ]
+        setattr(resources, field, strings)
+
+    ancestors = declaring.ancestors()
+    top = ancestors[1] if len(ancestors) > 1 else declaring
+    root = ancestors[0] if ancestors else declaring
+    resources.include_dirs = resources.include_dirs or [f"modelica://{top.name}/Resources/Include"]
+    resources.library_dirs = resources.library_dirs or [f"modelica://{top.name}/Resources/Library"]
+    resources.include_dirs = [_resolve_modelica_uri(uri, root) for uri in resources.include_dirs]
+    resources.library_dirs = [_resolve_modelica_uri(uri, root) for uri in resources.library_dirs]
+    return resources
+
+
 def _array_layout(external: ast.ExternalClause, declaring: ast.Class, name: str) -> str:
     """Return the arrayLayout of an external function or its language default (MLS 12.9.1.2)."""
     for annotation in (declaring.annotation, external.annotation):
@@ -1169,6 +1211,21 @@ def _array_layout(external: ast.ExternalClause, declaring: ast.Class, name: str)
                 f'arrayLayout of {name} must be "rowMajor" or "columnMajor"'
             )
     return "columnMajor" if external.language == "FORTRAN 77" else "rowMajor"
+
+
+def _resolve_modelica_uri(uri: str, root: ast.Class) -> str:
+    """Return the file path of a modelica: URI, or *uri* if it cannot be resolved (MLS 13.5)."""
+    match = re.fullmatch(r"modelica:/{1,2}([^/]+)(/.*)?", uri, re.IGNORECASE)
+    if match is None:
+        return uri
+    class_name, resource = match.groups()
+    top_name, *packages = class_name.split(".")
+    top = root.classes.get(top_name)
+    if top is None or top.resource_dir is None:
+        return uri
+    resource = resource or ""
+    path = str(top.resource_dir.joinpath(*packages, *filter(None, resource.split("/"))))
+    return path + os.sep if resource.endswith("/") else path
 
 
 def _set_default_external_call(external: ast.ExternalClause, instance: InstanceClass) -> None:
