@@ -16,7 +16,10 @@ import numpy as np
 from pymoca import ast
 from pymoca.tree import TreeListener, TreeWalker, flatten, range_values
 
+from ._callbacks import ExternalCallbacks, LocalObjectsCallback
+from ._evaluate import EvaluationError, Evaluator, interpret_function
 from ._options import _merge_default_options
+from .external import ExternalFunction, ExternalObject, load_external_functions, object_pointer
 from .model import DelayArgument, Model, StringVariable, Variable
 from .mtensor import _MTensor, _new_mx
 
@@ -151,14 +154,23 @@ def _with_value(node, name: str, value):
 
 
 class GeneratorWalker(TreeWalker):
-    """TreeWalker that skips processing of annotations"""
+    """TreeWalker that skips processing of annotations, and of functions other than *function*"""
 
-    def __init__(self, generator: "Optional[Generator]" = None):
+    def __init__(
+        self, generator: "Optional[Generator]" = None, function: Optional[ast.Class] = None
+    ):
         self.generator = generator
+        self.function = function
 
     def skip_child(self, tree: ast.Node, child_name: str) -> bool:
         skip = super().skip_child(tree, child_name)
         if isinstance(tree, ast.Class) and child_name == "annotation":
+            return True
+        # External functions are called through callbacks, their body is not generated
+        if isinstance(tree, ast.Class) and tree.external is not None:
+            return True
+        # A function is generated when first called, see Generator.get_function
+        if isinstance(tree, ast.Class) and _is_function(tree) and tree is not self.function:
             return True
         # The generator visits the body of a constructor/reduction itself, once per value
         if isinstance(tree, ast.ForArray) and self.generator is not None:
@@ -169,6 +181,11 @@ class GeneratorWalker(TreeWalker):
         # Symbols must come before classes, as we need to access symbol values when creating
         # CasADi interpolant functions.
         return sorted(keys, key=lambda attr: 0 if attr == "symbols" else 1)
+
+
+def _is_function(tree: ast.Class) -> bool:
+    """Whether a class is a function, also when pure, impure or an operator function."""
+    return tree.type.endswith("function")
 
 
 def _array_to_mx(value):
@@ -217,6 +234,19 @@ class Generator(TreeListener):
         self.map_mode = "inline" if options["unroll_loops"] else "serial"
         self.function_mode = (True, False) if options["inline_functions"] else (False, True)
         self.delay_counter = 0
+        self.external_library_paths = options["external_library_paths"]
+        self.external_finite_differences = options["external_finite_differences"]
+        # The tree before flattening, which still has the enumeration types
+        self.source_tree: Optional[ast.Tree] = None
+        self.model_name = class_name
+        self._external = None
+        # Ids of the model's external objects by symbol name
+        self.external_objects = {}
+        # The model's external object symbols not yet constructed, and those being constructed
+        self._unconstructed_objects: Dict[str, ast.Symbol] = {}
+        self._constructing_objects: set = set()
+        # Impure external functions already warned about
+        self.purity_warned = set()
 
         # NOTE: Part of MTensor workaround.
         self._expand_vectors_enabled = options["expand_vectors"]
@@ -280,11 +310,13 @@ class Generator(TreeListener):
 
         self.entered_classes.append(tree)
         self.nodes.setdefault(tree, {})
+        if not _is_function(tree) and tree.external_objects:
+            self._construct_external_objects(tree)
 
     def exitClass(self, tree):
         logger.debug("exitClass {}".format(tree.name))
 
-        if tree.type == "function":
+        if _is_function(tree):
             # Already handled previously
             self.entered_classes.pop()
             return
@@ -550,6 +582,8 @@ class Generator(TreeListener):
                 mode = "linear"
             func = ca.interpolant("interpolant", mode, [xp, yp], np.array(zp).ravel(order="F"))
             src = func(ca.vertcat(arg_1, arg_2))
+        elif op in self.root.classes and self.root.classes[op].external is not None:
+            src = ca.vertcat(*self._call_external(op, tree.operands))
         elif op in OP_MAP and n_operands == 2:
             lhs = ca.MX(_array_to_mx(self.get_mx(tree.operands[0])))
             rhs = ca.MX(_array_to_mx(self.get_mx(tree.operands[1])))
@@ -1279,6 +1313,14 @@ class Generator(TreeListener):
                 if f.name == tree.name:
                     return f.index_variable
 
+        if tree.name in self.external_objects and not _is_function(self.current_class):
+            return ca.MX(self.external_objects[tree.name])
+
+        if tree.name not in self.current_class.symbols:
+            ordinal = self.enumeration_literal(".".join(tree.to_tuple()))
+            if ordinal is not None:
+                return ca.MX(ordinal)
+
         # Check ordinary symbols
         symbol = self.current_class.symbols[tree.name]
         s = self.get_mx(symbol)
@@ -1318,34 +1360,200 @@ class Generator(TreeListener):
             self.src[tree] = s
         return self.src[tree]
 
-    def get_function(self, function_name):
-        if function_name in self.functions:
-            return self.functions[function_name]
+    def enumeration_literal(self, name: str) -> Optional[int]:
+        """Return the ordinal of the enumeration literal *name*, if it is one (MLS 4.8.5)."""
+        if self.source_tree is None or "." not in name:
+            return None
+        *class_path, literal = name.split(".")
+        # Flattening names it without the leading parts it shares with the flattened class
+        flat_class = self.current_class
+        scope = flat_class.name if _is_function(flat_class) else self.model_name
+        scope_path = scope.split(".")
+        for n_scope in range(len(scope_path), -1, -1):
+            # A common prefix of length n_scope ends where the paths differ
+            if scope_path[n_scope : n_scope + 1] == class_path[:1]:
+                continue
+            full_path = scope_path[:n_scope] + class_path
+            cls = self.source_tree
+            for part in full_path:
+                cls = cls.classes.get(part) if cls is not None else None
+            if cls is not None and ast.is_enumeration(cls):
+                symbol = cls.symbols.get(literal)
+                if isinstance(symbol, ast.EnumerationLiteral):
+                    return symbol.ordinal
+        return None
 
-        try:
-            tree = self.root.classes[function_name]
-        except KeyError:
-            raise Exception("Unknown function {}".format(function_name))
+    def evaluator(self) -> Evaluator:
+        """Return an evaluator of expressions with values of the current class's symbols."""
+        symbols = self.current_class.symbols
 
-        inputs = []
-        outputs = []
-        tmp = []
-        for s in tree.symbols.values():
-            src = self.get_mx(s)
-            if "input" in s.prefixes:
-                inputs.append(src)
-            elif "output" in s.prefixes:
-                outputs.append(src)
+        def lookup(name):
+            if name in self._constructing_objects:
+                raise EvaluationError(f"External object {name} is constructed from itself")
+            if name in self._unconstructed_objects:
+                self._construct_external_object(name)
+            if name in self.external_objects:
+                return object_pointer(self.external_objects[name])
+            if name in symbols and "input" in symbols[name].prefixes:
+                # Its default only applies to calls without it
+                raise NotImplementedError(f"{name} is an input of {self.current_class.name}")
+            if name not in symbols:
+                ordinal = self.enumeration_literal(name)
+                if ordinal is None:
+                    raise NotImplementedError(f"{name} has no value at generation time")
+                return ordinal
+            return evaluate(symbols[name].value)
+
+        def call(name, args):
+            tree = self.root.classes.get(name)
+            if tree is None:
+                raise NotImplementedError(f"Cannot evaluate a call to {name}")
+            # Missing inputs take their defaults, evaluated in the callee (MLS 12.4.1)
+            if tree.external is not None:
+                return self.get_external_function(name)(*args)
+            return interpret_function(tree, args, call)
+
+        evaluate = Evaluator(lookup, call)
+        return evaluate
+
+    @property
+    def external(self) -> ExternalCallbacks:
+        if self._external is None:
+            # Built on first use, so models that never call external code need no compiler
+            functions = [c for c in self.root.classes.values() if _is_function(c) and c.external]
+            self._external = ExternalCallbacks(
+                load_external_functions(functions, self.external_library_paths),
+                self.model._external_callbacks,
+                self.external_finite_differences,
+                self.get_function,
+            )
+        return self._external
+
+    def get_external_function(self, function_name: str) -> ExternalFunction:
+        function = self.external.functions[function_name]
+        if isinstance(function, NotImplementedError):
+            raise function
+        return function
+
+    def _call_external(self, function_name: str, operands: list) -> list:
+        """Return the outputs of a call to an external function through a callback."""
+        function = self.get_external_function(function_name)
+        if any(function.is_external_object(s) for s in function.outputs):
+            # A constructor call is an object binding, which is constructed numerically
+            return [ca.MX(np.nan)]
+        if len(operands) != len(function.inputs):
+            raise NotImplementedError(
+                f"Call to external function {function_name} without all of its arguments"
+            )
+        self._check_purity(function.tree)
+        bound, args = {}, {}
+        for i, (symbol, operand) in enumerate(zip(function.inputs, operands)):
+            if function.is_string(symbol):
+                bound[i] = self._string_argument(function, symbol, operand)
             else:
-                tmp.append(src)
+                args[i] = ca.MX(_array_to_mx(self.get_mx(operand)))
+        return self.external.call(function_name, args, bound)
 
+    def _check_purity(self, tree: ast.Class) -> None:
+        """Warn once about a call of an impure external function in equations (MLS 12.3)."""
+        if tree.name in self.purity_warned or tree.name == "Modelica.Utilities.Streams.print":
+            return
+        caller = self.current_class
+        if tree.type == "function":
+            message = "is declared neither pure nor impure, so it is impure (deprecated)"
+        elif tree.type.startswith("impure") and not caller.type.startswith("impure"):
+            message = f"is impure, but called in {caller.name}"
+        else:
+            return
+        self.purity_warned.add(tree.name)
+        logger.warning(
+            "External function %s %s. It is called like a pure function, so its calls may be"
+            " merged or repeated (MLS 12.3)",
+            tree.name,
+            message,
+        )
+
+    def _string_argument(self, function: ExternalFunction, symbol: ast.Symbol, operand):
+        """Return the value of a String argument, which must be known at generation time."""
+        try:
+            return self.evaluator()(operand)
+        except (EvaluationError, NotImplementedError) as e:
+            raise NotImplementedError(
+                f"String input {symbol.name} of external function {function.name} must"
+                f" evaluate at generation time, unlike {operand}: {e}"
+            ) from e
+
+    def _construct_external_objects(self, tree: ast.Class) -> None:
+        """Construct the external objects of a model, which live as long as the Model."""
+        self._unconstructed_objects = {
+            s.name: s for s in tree.symbols.values() if str(s.type) in tree.external_objects
+        }
+        while self._unconstructed_objects:
+            self._construct_external_object(next(iter(self._unconstructed_objects)))
+
+    def _construct_external_object(self, name: str) -> None:
+        """Construct a model's external object, after the objects its arguments use."""
+        tree = self.current_class
+        symbol = self._unconstructed_objects.pop(name)
+        self._constructing_objects.add(name)
+        evaluate = self.evaluator()
+        try:
+            args = [evaluate(operand) for operand in symbol.value.operands]
+        except (NotImplementedError, ValueError, KeyError) as e:
+            raise NotImplementedError(
+                f"The constructor arguments of external object {name} must evaluate"
+                f" at generation time: {e}"
+            ) from e
+        finally:
+            self._constructing_objects.discard(name)
+        constructor, destructor = map(
+            self.get_external_function, tree.external_objects[str(symbol.type)]
+        )
+        (pointer,) = constructor(*args)
+        external_object = ExternalObject(pointer, destructor)
+        self.model._external_objects.append(external_object)
+        self.external_objects[name] = external_object.id
+        del tree.symbols[name]
+
+    def _local_objects_function(self, tree, inputs, outputs, tmp, objects):
+        """Return a callback for a function with protected external objects (MLS 12.9.7)."""
+        # Ids of the objects in construction order, which a constructor may take
+        constructors, object_ids = [], []
+        for symbol in _construction_order(objects):
+            constructor, destructor = map(
+                self.get_external_function, tree.external_objects[str(symbol.type)]
+            )
+            bound, numeric = {}, []
+            operands = symbol.value.operands
+            for i, (formal, operand) in enumerate(zip(constructor.inputs, operands)):
+                if constructor.is_string(formal):
+                    bound[i] = self._string_argument(constructor, formal, operand)
+                else:
+                    numeric.append(ca.MX(_array_to_mx(self.get_mx(operand))))
+            args_function = ca.Function(
+                f"{symbol.name}_constructor_args", inputs + object_ids, numeric
+            )
+            constructors.append((constructor, destructor, args_function, bound))
+            object_ids.append(self.get_mx(symbol))
+
+        body = self._statements_function(
+            tree.name + "_body", inputs + object_ids, outputs, tmp, tree.statements
+        )
+        # Objects exist only within a call, so sensitivities use finite differences
+        opts = {"enable_fd": self.external_finite_differences}
+        callback = LocalObjectsCallback(tree.name.replace(".", "_"), body, constructors, opts)
+        self.model._external_callbacks.append(callback)
+        return callback
+
+    def _statements_function(self, name, inputs, outputs, tmp, statements) -> ca.Function:
+        """Return a function of *inputs* that runs *statements* and returns *outputs*."""
         # Store current variable values
         values = {}
         for variable in inputs:
             values[variable] = variable
 
         # Process statements in order
-        for statement in tree.statements:
+        for statement in statements:
             src = self.get_mx(statement)
             for assignment in src:
                 [values[assignment.left]] = ca.substitute(
@@ -1355,12 +1563,79 @@ class Generator(TreeListener):
         output_expr = ca.substitute(
             [values[output] for output in outputs], tmp, [values[t] for t in tmp]
         )
-        # function_name is a fully qualified Modelica class name (dot-separated),
+        # name is a fully qualified Modelica class name (dot-separated),
         # which CasADi does not accept as a Function name.
-        func = ca.Function(function_name.replace(".", "_"), inputs, output_expr)
-        self.functions[function_name] = func
+        return ca.Function(name.replace(".", "_"), inputs, output_expr)
 
+    def get_function(self, function_name):
+        if function_name in self.functions:
+            return self.functions[function_name]
+
+        try:
+            tree = self.root.classes[function_name]
+        except KeyError:
+            raise Exception("Unknown function {}".format(function_name))
+
+        # Generate the function here, so one used only at generation time is never generated.
+        # The loops of a calling equation are not in scope of the function (MLS 5.3.1).
+        for_loops, self.for_loops = self.for_loops, deque()
+        try:
+            GeneratorWalker(self, tree).walk(self, tree)
+            self.entered_classes.append(tree)
+            try:
+                func = self._generate_function(tree)
+            finally:
+                self.entered_classes.pop()
+        finally:
+            self.for_loops = for_loops
+        self.functions[function_name] = func
         return func
+
+    def _generate_function(self, tree: ast.Class):
+        inputs = []
+        outputs = []
+        objects = []
+        tmp = []
+        for s in tree.symbols.values():
+            src = self.get_mx(s)
+            if "input" in s.prefixes:
+                inputs.append(src)
+            elif "output" in s.prefixes:
+                outputs.append(src)
+            elif str(s.type) in tree.external_objects:
+                objects.append(s)
+            else:
+                tmp.append(src)
+
+        if objects:
+            return self._local_objects_function(tree, inputs, outputs, tmp, objects)
+        return self._statements_function(tree.name, inputs, outputs, tmp, tree.statements)
+
+
+def _construction_order(objects: list[ast.Symbol]) -> list[ast.Symbol]:
+    """Return external objects ordered so each is built after the objects its binding uses."""
+
+    class Collector(TreeListener):
+        def __init__(self):
+            super().__init__()
+            self.names: set[str] = set()
+
+        def enterComponentRef(self, tree: ast.ComponentRef) -> None:
+            self.names.add(tree.name)
+
+    names: dict[str, set[str]] = {}
+    for symbol in objects:
+        collector = Collector()
+        TreeWalker().walk(collector, symbol.value)
+        names[symbol.name] = collector.names
+    pending = {s.name: s for s in objects}
+    ordered = []
+    while pending:
+        ready = next((n for n in pending if not names[n] & (pending.keys() - {n})), None)
+        if ready is None:
+            raise ValueError(f"External objects {', '.join(pending)} are bound to each other")
+        ordered.append(pending.pop(ready))
+    return ordered
 
 
 def generate(ast_tree: ast.Tree, model_name: str, options: Dict[str, bool] = None) -> Model:
@@ -1375,6 +1650,7 @@ def generate(ast_tree: ast.Tree, model_name: str, options: Dict[str, bool] = Non
     component_ref = ast.ComponentRef.from_string(model_name)
     flat_tree = flatten(ast_tree, component_ref)
     casadi_gen = Generator(flat_tree, model_name, options)
+    casadi_gen.source_tree = ast_tree
     ast_walker = GeneratorWalker(casadi_gen)
     ast_walker.walk(casadi_gen, flat_tree)
     return casadi_gen.model
