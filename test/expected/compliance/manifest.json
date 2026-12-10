@@ -3,6 +3,42 @@
   "library": "Modelica-Compliance",
   "models": [
     {
+      "name": "ModelicaCompliance.Connections.Stream.ActualStreamNonStream",
+      "should_pass": false
+    },
+    {
+      "name": "ModelicaCompliance.Connections.Stream.ActualStreamSimple",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Connections.Stream.InStreamNonStream",
+      "should_pass": false
+    },
+    {
+      "name": "ModelicaCompliance.Connections.Stream.InStreamPipeline",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Connections.Stream.InStreamTwoInside",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Connections.Stream.StreamConnector",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Connections.Stream.StreamConnectorMissingFlow",
+      "should_pass": false
+    },
+    {
+      "name": "ModelicaCompliance.Connections.Stream.StreamConnectorMultiFlow",
+      "should_pass": false
+    },
+    {
+      "name": "ModelicaCompliance.Connections.Stream.StreamOutsideConnector",
+      "should_pass": false
+    },
+    {
       "name": "ModelicaCompliance.Inheritance.Flattening.BaseClassWithReplaceableElement",
       "should_pass": true
     },
@@ -521,7 +557,8 @@
       "Scoping/Visibility",
       "Inheritance/Flattening",
       "Modification/Flattening",
-      "Redeclare/Flattening"
+      "Redeclare/Flattening",
+      "Connections/Stream"
     ]
   },
   "sha": "9734eb101c1adf3bc59ee2ec999e53fffbc13f4b"

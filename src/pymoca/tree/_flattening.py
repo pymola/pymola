@@ -17,8 +17,6 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import TypeVar, cast, overload
 
-import numpy as np
-
 from . import (
     FlatteningError,
     InstantiationError,
@@ -27,14 +25,16 @@ from . import (
     NameLookupError,
     RecursionGuard,
 )
+from ._connection_sets import ConnectionSets, sum_terms
 from ._instantiation import (
     _VARIABILITY_ORDER,
     _get_lexical_parent_instance,
     _instantiate_class,
     instantiate,
 )
-from ._listener import TreeListener, TreeWalker, logger
+from ._listener import TreeListener, TreeWalker
 from ._name_lookup import _find_name
+from ._stream import expand_stream_operators
 from .instance import (
     InstanceClass,
     InstanceElement,
@@ -123,6 +123,7 @@ def _flatten_instance(
     guard: RecursionGuard | None = None,
     opts: LookupOptions | None = None,
     prefix: str = "",
+    replaced: list[str] | None = None,
 ) -> None:
     """Flatten an instance class
 
@@ -132,6 +133,7 @@ def _flatten_instance(
     :param guard: Cycle detection state shared across a single operation
     :param opts: Name lookup options (instantiate_in_place, search flags, etc.)
     :param prefix: The prefix for the current instance
+    :param replaced: Log of flat symbol names overwritten during this operation
     :return: None
 
     The passed instance may be updated by fully instantiating elements as needed.
@@ -183,6 +185,8 @@ def _flatten_instance(
         guard = RecursionGuard()
     if opts is None:
         opts = LookupOptions()
+    if replaced is None:
+        replaced = []
     ctx = FlatteningContext(flat_class=flat_class, guard=guard, opts=opts)
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
@@ -196,6 +200,14 @@ def _flatten_instance(
             flat_name = prefix + "." + name
         else:
             flat_name = name
+        if "stream" in symbol.prefixes and instance.type not in (
+            "connector",
+            "expandableconnector",
+        ):
+            raise ModelicaSemanticError(
+                f"Stream variable {flat_name} is not in a connector: stream prefix is only"
+                " allowed in a connector declaration (MLS 15.1)"
+            )
         flat_symbol: InstanceSymbol = copy.copy(symbol)
         # dimensions inner lists are shared with the parsed AST via
         # _copy_symbol_contents; _resolve_dimensions mutates dim_list[i] in-place,
@@ -207,13 +219,14 @@ def _flatten_instance(
         # propagate to the parent model's flattened namespace.
         if prefix:
             flat_symbol.prefixes = [p for p in flat_symbol.prefixes if p not in ("input", "output")]
-        if symbol.type.name in InstanceTree.BUILTIN_TYPES:
+        if symbol.type.name in InstanceTree.BUILTIN_TYPES or (
+            # Enumeration-typed symbols are simple leaf types (MLS 4.8.5)
+            isinstance(flat_symbol.type, InstanceClass)
+            and ast.is_enumeration(flat_symbol.type)
+        ):
             flat_symbol.name = flat_name
-            flat_class.symbols[flat_name] = flat_symbol
-        elif isinstance(flat_symbol.type, InstanceClass) and ast.is_enumeration(flat_symbol.type):
-            # Enumeration-typed symbols are simple leaf types (MLS 4.8.5), treated
-            # symmetrically with builtin types: place directly in the flat namespace.
-            flat_symbol.name = flat_name
+            if flat_name in flat_class.symbols:
+                replaced.append(flat_name)
             flat_class.symbols[flat_name] = flat_symbol
         elif not isinstance(flat_symbol.type, InstanceClass):
             # scope==instance (declaring class) already differs from flat_class (root); no
@@ -243,7 +256,8 @@ def _flatten_instance(
             _resolve_modifications(flat_symbol, ctx)
         else:
             # 1.6 Recursively "handle" non-simple types
-            symbols_before_recursive = set(flat_class.symbols.keys())
+            symbols_before_recursive = set(flat_class.symbols)
+            n_replaced = len(replaced)
             assert isinstance(flat_symbol.type, InstanceClass)
             _flatten_instance(
                 flat_symbol.type,
@@ -251,18 +265,23 @@ def _flatten_instance(
                 guard=guard,
                 opts=opts,
                 prefix=flat_name,
+                replaced=replaced,
             )
 
             # Propagate outer symbol dimensions to inner symbols (MLS 5.6.2 step 1.3)
             # Always propagate (including scalar [[None]]) to preserve nesting depth
-            # for backend indexing.  Only propagate to symbols added by this recursive
-            # call to avoid double-prepending when extends chains share component names.
+            # for backend indexing.  Only propagate to symbols added or replaced by this
+            # recursive call to avoid double-prepending when extends chains share
+            # component names.
             outer_dims = flat_symbol.dimensions
             flat_name_prefix = flat_name + "."
-            new_sym_names = set(flat_class.symbols.keys()) - symbols_before_recursive
+            new_sym_names = set(flat_class.symbols) - symbols_before_recursive
+            new_sym_names.update(replaced[n_replaced:])
             outer_variability = next(
                 (p for p in _VARIABILITY_ORDER if p in flat_symbol.prefixes), None
             )
+            # flow and stream of a record component apply to its elements (MLS 4.4.2.2)
+            outer_connector_prefixes = [p for p in ("flow", "stream") if p in flat_symbol.prefixes]
             for sym_name in new_sym_names:
                 if sym_name == flat_name:
                     # A collapsed builtin leaf has no array-ness of its own
@@ -274,6 +293,12 @@ def _flatten_instance(
                     # the most restrictive variability wins (MLS 4.4.4.1).
                     if outer_variability is not None:
                         _apply_outer_variability(sym, outer_variability)
+                    # Parameters and constants are not connected (MLS 9.3)
+                    if "parameter" in sym.prefixes or "constant" in sym.prefixes:
+                        continue
+                    for pfx in outer_connector_prefixes:
+                        if pfx not in sym.prefixes:
+                            sym.prefixes.insert(0, pfx)
 
             # Propagate outer symbol prefixes and replaceable to the leaf builtin symbol
             inner_sym = flat_class.symbols.get(flat_name)
@@ -298,6 +323,7 @@ def _flatten_instance(
             guard=guard,
             opts=opts,
             prefix=prefix,
+            replaced=replaced,
         )
 
     # 1.7 Resolve references in equations and algorithms
@@ -851,24 +877,45 @@ def _find_local_or_inherited_symbol(instance: InstanceClass, name: str) -> Insta
     return None
 
 
-def _is_inner_connector(ref: ast.ComponentRef, instance: InstanceClass) -> bool:
-    """Determine if a connect ref is an inside connector per MLS 9.1.2.
+def _connect_ref_inside(ref: ast.ComponentRef, instance: InstanceClass) -> bool:
+    """Check that a connect ref names a connector of instance, True if inside (MLS 9.1.2).
 
-    A connector is inside if the first name in the ref resolves to a non-connector
-    component (i.e., the connector is a port of that component). If the first name
-    resolves to a connector of the current class, the ref is outside - including any
-    connector element of it reached by a deeper path.
+    Raises:
+        ModelicaSemanticError: for a ref not of a form allowed by MLS 9.1
+        NotImplementedError: for an undeclared member of an expandable connector (MLS 9.1.3)
+        NameLookupError: for any other unknown name
     """
-    first_name = ref.name
-    sym = _find_local_or_inherited_symbol(instance, first_name)
-    if sym is None:
-        return False
-    if isinstance(sym.type, InstanceClass) and sym.type.type in (
-        "connector",
-        "expandableconnector",
-    ):
-        return False
-    return True
+    scope = instance
+    part = ref
+    inside = True
+    depth = 0
+    while True:
+        sym = _find_local_or_inherited_symbol(scope, part.name)
+        if sym is None:
+            if scope.type == "expandableconnector":
+                raise NotImplementedError(
+                    f"Connect to undeclared member {part.name} of expandable connector"
+                    f" {scope.name} in connect ref {ref} is not supported"
+                )
+            raise NameLookupError(f"Connect ref {ref} not found in {instance.full_name}")
+        is_connector = isinstance(sym.type, InstanceClass) and sym.type.type in (
+            "connector",
+            "expandableconnector",
+        )
+        if depth == 0:
+            inside = not is_connector
+        if not (is_connector or scope.type == "expandableconnector" or (depth == 0 and part.child)):
+            raise ModelicaSemanticError(
+                f"Connect ref {ref} in {instance.full_name} names non-connector {part.name}:"
+                " only connectors of the class or of its components can be connected (MLS 9.3)"
+            )
+        if not part.child:
+            return inside
+        if not isinstance(sym.type, InstanceClass):
+            raise NameLookupError(f"Connect ref {ref} not found in {instance.full_name}")
+        scope = sym.type
+        part = part.child[0]
+        depth += 1
 
 
 def _enter_for_indices(
@@ -902,6 +949,8 @@ def _resolve_equation_refs(
         _rewrite_operand_list(node.arguments, scope, ctx)
     elif isinstance(node, ast.ConnectClause):
         assert ctx.prefix is not None
+        node._left_inner = _connect_ref_inside(node.left, scope)
+        node._right_inner = _connect_ref_inside(node.right, scope)
         _collapse_to_flat_name(node.left, ctx.prefix)
         _collapse_to_flat_name(node.right, ctx.prefix)
     elif isinstance(node, ast.ForEquation):
@@ -967,17 +1016,8 @@ def _collect_and_resolve_equations(
 
     for eq in equations:
         eq_copy = copy.deepcopy(eq)
-        if isinstance(eq_copy, ast.ConnectClause):
-            # Annotate inner/outer per MLS 9.2 (before flattening collapses children)
-            assert isinstance(eq, ast.ConnectClause)
-            eq_copy._left_inner = _is_inner_connector(cast(ast.ComponentRef, eq.left), instance)
-            eq_copy._right_inner = _is_inner_connector(cast(ast.ComponentRef, eq.right), instance)
-            # Manually flatten connect refs (connector names aren't in flat_class.symbols)
-            _collapse_to_flat_name(eq_copy.left, prefix)
-            _collapse_to_flat_name(eq_copy.right, prefix)
-        else:
-            walker.walk(func_resolver, eq_copy)
-            _resolve_equation_refs(eq_copy, instance, ctx)
+        walker.walk(func_resolver, eq_copy)
+        _resolve_equation_refs(eq_copy, instance, ctx)
         flat_class.equations.append(eq_copy)
 
     for eq in initial_equations:
@@ -1049,6 +1089,7 @@ def _generate_connect_equations(flat_class: InstanceClass):
     For each ConnectClause, expand into variable-level equations:
     - Non-flow variables (no prefix, input, output): equality equations
     - Flow variables: Kirchhoff sum-to-zero equations
+    - Stream variables: inStream()/actualStream() expansion (MLS 15.2)
     - Constant/parameter: skipped
     Disconnected flow variables default to 0.
     """
@@ -1058,7 +1099,8 @@ def _generate_connect_equations(flat_class: InstanceClass):
         if "flow" in sym.prefixes:
             disconnected_flow_variables[name] = name
 
-    flow_connections = OrderedDict()
+    flow_connections = ConnectionSets(flat_class.symbols)
+    stream_connections = ConnectionSets(flat_class.symbols)
     orig_equations = flat_class.equations[:]
     flat_class.equations = []
 
@@ -1067,8 +1109,8 @@ def _generate_connect_equations(flat_class: InstanceClass):
             flat_class.equations.append(equation)
             continue
 
-        left_inner = getattr(equation, "_left_inner", False)
-        right_inner = getattr(equation, "_right_inner", False)
+        left_inner = equation._left_inner
+        right_inner = equation._right_inner
         left_name = equation.left.name
         right_name = equation.right.name
 
@@ -1078,12 +1120,15 @@ def _generate_connect_equations(flat_class: InstanceClass):
         for sym_name, sym in flat_class.symbols.items():
             if sym_name.startswith(left_prefix):
                 suffix = sym_name[len(left_prefix) :]
-                type_indices = getattr(sym.type, "indices", [])
+                # One index group per name part, matching the member symbols
+                type_indices = [[None] for _ in ast.split_name(suffix)]
                 connector_vars.append((suffix, sym.prefixes, type_indices))
 
         if not connector_vars:
             # Elementary type connection (e.g., connecting Reals directly)
-            flat_class.equations.append(ast.Equation(left=equation.left, right=equation.right))
+            # A connector without members (empty or memberless expandable) gives no equation
+            if left_name in flat_class.symbols:
+                flat_class.equations.append(ast.Equation(left=equation.left, right=equation.right))
             continue
 
         for suffix, prefixes, type_indices in connector_vars:
@@ -1098,42 +1143,12 @@ def _generate_connect_equations(flat_class: InstanceClass):
                 indices=equation.right.indices + type_indices,
             )
 
-            if len(prefixes) == 0 or prefixes[0] in ["input", "output"]:
+            if "stream" in prefixes:
+                stream_connections.connect(left, left_inner, right, right_inner)
+            elif len(prefixes) == 0 or prefixes[0] in ["input", "output"]:
                 flat_class.equations.append(ast.Equation(left=left, right=right))
             elif "flow" in prefixes:
-                # Build flow connection groups for sum-to-zero equations
-                left_key = (
-                    l_name,
-                    tuple(
-                        i.value if isinstance(i, ast.Primary) else str(i)
-                        for index_array in left.indices
-                        for i in index_array
-                        if i is not None
-                    ),
-                    left_inner,
-                )
-                right_key = (
-                    r_name,
-                    tuple(
-                        i.value if isinstance(i, ast.Primary) else str(i)
-                        for index_array in right.indices
-                        for i in index_array
-                        if i is not None
-                    ),
-                    right_inner,
-                )
-
-                left_connected = flow_connections.get(left_key, OrderedDict())
-                right_connected = flow_connections.get(right_key, OrderedDict())
-
-                left_connected.update(right_connected)
-                connected = left_connected
-                connected[left_key] = (left, left_inner)
-                connected[right_key] = (right, right_inner)
-
-                for k in connected:
-                    flow_connections[k] = connected
-
+                flow_connections.connect(left, left_inner, right, right_inner)
                 disconnected_flow_variables.pop(l_name, None)
                 disconnected_flow_variables.pop(r_name, None)
             elif prefixes[0] in ["constant", "parameter"]:
@@ -1144,33 +1159,24 @@ def _generate_connect_equations(flat_class: InstanceClass):
                 )
 
     # Generate flow sum-to-zero equations
-    processed: set[int] = set()
-    for connected_variables in flow_connections.values():
-        if id(connected_variables) not in processed:
-            processed.add(id(connected_variables))
-            operand_specs = list(connected_variables.values())
-            if all(not op_spec[1] for op_spec in operand_specs):
-                # All outer variables — no sign inversion needed
-                operands = [op_spec[0] for op_spec in operand_specs]
-            else:
-                operands = [
-                    (
-                        op_spec[0]
-                        if op_spec[1]
-                        else ast.Expression(operator="-", operands=[op_spec[0]])
-                    )
-                    for op_spec in operand_specs
-                ]
-            expr = operands[-1]
-            for op in reversed(operands[:-1]):
-                expr = ast.Expression(operator="+", operands=[op, expr])
-            flat_class.equations.append(ast.Equation(left=expr, right=ast.Primary(value=0)))
+    for members in flow_connections.member_groups():
+        # All outer variables - no sign inversion needed
+        all_outside = not any(inside for _, inside in members)
+        operands = [
+            ref if inside or all_outside else ast.Expression(operator="-", operands=[ref])
+            for ref, inside in members
+        ]
+        flat_class.equations.append(
+            ast.Equation(left=sum_terms(operands), right=ast.Primary(value=0))
+        )
 
     # Disconnected flow variables default to 0
     for name in disconnected_flow_variables.values():
         flat_class.equations.append(
             ast.Equation(left=ast.ComponentRef(name=name), right=ast.Primary(value=0))
         )
+
+    expand_stream_operators(flat_class, stream_connections.sets)
 
 
 def _get_parameter_value_from_chain(isym: InstanceSymbol) -> ast.Primary | None:
@@ -1708,42 +1714,6 @@ def _instance_to_ast_class(flat_instance: InstanceClass) -> ast.Class:
     return flat_class
 
 
-def _add_connector_symbols(
-    instance: InstanceClass,
-    flat_class: ast.Class,
-    prefix: str,
-) -> None:
-    """Walk the instance tree and add connector-level symbols to *flat_class*.
-
-    ``expand_connectors`` expects a symbol entry for each connector (e.g.
-    ``a.up``) with a ``_connector_type`` attribute containing a flat
-    ``ast.Class`` of the connector's variables.  The new flattening only
-    produces leaf symbols (``a.up.H``, ``a.up.Q``), so we recreate the
-    intermediate entries here.
-    """
-    for name, sym in instance.symbols.items():
-        if not isinstance(sym.type, InstanceClass):
-            continue
-        full_name = prefix + "." + name if prefix else name
-        if sym.type.type in ("connector", "expandableconnector"):
-            # Create a stub symbol for this connector
-            stub = ast.Symbol()
-            stub.name = full_name
-            stub.type = ast.ComponentRef(name=sym.type.name)
-            stub.prefixes = list(sym.prefixes)
-            stub.comment = sym.comment
-            # Flatten the connector type to get its variables
-            connector_flat = flatten_instance(sym.type)
-            stub._connector_type = _instance_to_ast_class(connector_flat)
-            flat_class.symbols[full_name] = stub
-        # Recurse into composite types (models containing connectors)
-        _add_connector_symbols(sym.type, flat_class, full_name)
-    # Recurse into extends instances (connectors inherited from base classes)
-    for extends in instance.extends:
-        if isinstance(extends, InstanceClass):
-            _add_connector_symbols(extends, flat_class, prefix)
-
-
 def flatten_class(
     root: ast.Tree,
     class_name: str | ast.ComponentRef,
@@ -1770,35 +1740,19 @@ def flatten_to_tree(root: ast.Tree, class_name: ast.ComponentRef) -> ast.Tree:
     class_name_str = str(class_name)
     instance = instantiate(root, class_name_str)
 
-    # 2. Flatten (defer connect expansion to expand_connectors below)
-    flat_instance = flatten_instance(instance, expand_connect=False)
+    # 2. Flatten
+    flat_instance = flatten_instance(instance)
 
     # 3. Convert InstanceClass → ast.Class
     flat_class = _instance_to_ast_class(flat_instance)
 
-    # 4. Add connector-level symbols with _connector_type for expand_connectors.
-    #    Must happen before the ComponentRef walk so connector names (e.g. plug_p)
-    #    are present in flat_class.symbols and equation refs like plug_p.pin get
-    #    resolved.  The new flattening recurses into connectors producing leaf
-    #    symbols (e.g. a.up.H, a.up.Q) but expand_connectors expects an
-    #    intermediate symbol for each connector (e.g. a.up) with _connector_type.
-    _add_connector_symbols(instance, flat_class, prefix="")
-
-    # 5. Resolve component refs in symbol attributes (e.g. value = 2 * p1 → 2 * nested.p1).
+    # 4. Resolve component refs in symbol attributes (e.g. value = 2 * p1 -> 2 * nested.p1).
     # Symbols are fresh objects from _instance_to_ast_class, but their value attributes
     # (start, min, max, value, …) come from _to_ast_value which returns ComponentRef /
     # Expression / Array objects BY REFERENCE from the parsed AST.  ComponentRefFlattener
     # mutates those objects in-place, which would corrupt the shared parsed AST and break
     # subsequent flattenings of other models.  Deepcopy only the non-trivial attrs before
     # walking; Primary / scalar values are immutable and safe to share.
-    # _connector_type on connector stubs must be hidden from the walker: it holds
-    # an ast.Class whose ComponentRefs are shared with the parsed AST and must not
-    # be mutated.  Strip and restore around the walk.
-    connector_types = {}
-    for sym_name, sym in flat_class.symbols.items():
-        ct = sym.__dict__.pop("_connector_type", None)
-        if ct is not None:
-            connector_types[sym_name] = ct
     w = TreeWalker()
     for sym_name, sym in flat_class.symbols.items():
         parent, dot, _ = ast.rpartition_name(sym_name)
@@ -1810,11 +1764,8 @@ def flatten_to_tree(root: ast.Tree, class_name: ast.ComponentRef) -> ast.Tree:
         if sym.dimensions:
             sym.dimensions = copy.deepcopy(sym.dimensions)
         w.walk(ComponentRefFlattener(flat_class, prefix), sym)
-    for sym_name, ct in connector_types.items():
-        flat_class.symbols[sym_name]._connector_type = ct
 
-    # 6. Post-processing (same order as legacy flatten)
-    expand_connectors(flat_class)
+    # 5. Post-processing (same order as legacy flatten)
     for func in flat_class.functions.values():
         add_variable_value_statements(func)
     annotate_states(flat_class)
@@ -1916,167 +1867,6 @@ class ComponentRefFlattener(TreeListener):
         self.depth -= 1
         if self.depth < self.cutoff_depth:
             self.cutoff_depth = sys.maxsize
-
-
-def expand_connectors(node: ast.Class) -> None:
-    # keep track of which flow variables have been connected to, and which ones haven't
-    disconnected_flow_variables = OrderedDict()
-    for sym in node.symbols.values():
-        if "flow" in sym.prefixes:
-            disconnected_flow_variables[sym.name] = sym
-
-    # add flow equations
-    # for all equations in original class
-    flow_connections = OrderedDict()
-    orig_equations = node.equations[:]
-    node.equations = []
-    for equation in orig_equations:
-        if isinstance(equation, ast.ConnectClause):
-            # expand connector
-            if len(equation.left.child) != 0:
-                raise Exception(
-                    "Could not resolve {} in connect clause ({}*, {}*)".format(
-                        equation.left, equation.left, equation.right
-                    )
-                )
-            if len(equation.right.child) != 0:
-                raise Exception(
-                    "Could not resolve {} in connect clause ({}*, {}*)".format(
-                        equation.right, equation.left, equation.right
-                    )
-                )
-
-            sym_left = node.symbols[equation.left.name]
-            sym_right = node.symbols[equation.right.name]
-
-            class_left = getattr(sym_left, "_connector_type", None)
-            class_right = getattr(sym_right, "_connector_type", None)
-            if class_left is None or class_right is None:
-                # Elementary connect (no connector type — e.g. Real): emit equation directly.
-                primary_types = ["Real"]
-                # TODO
-                if (
-                    sym_left.type.name not in primary_types
-                    or sym_right.type.name not in primary_types
-                ):
-                    logger.warning(
-                        "Connector class {} or {} not defined.  "
-                        "Assuming it to be an elementary type.".format(
-                            sym_left.type, sym_right.type
-                        )
-                    )
-                connect_equation = ast.Equation(left=equation.left, right=equation.right)
-                node.equations.append(connect_equation)
-            else:
-                # TODO: Add check about matching inputs and outputs
-
-                for connector_variable in class_left.symbols.values():
-                    left_name = equation.left.name + "." + connector_variable.name
-                    right_name = equation.right.name + "." + connector_variable.name
-                    left = ast.ComponentRef(
-                        name=left_name,
-                        indices=equation.left.indices + connector_variable.type.indices,
-                    )
-                    right = ast.ComponentRef(
-                        name=right_name,
-                        indices=equation.right.indices + connector_variable.type.indices,
-                    )
-                    if len(connector_variable.prefixes) == 0 or connector_variable.prefixes[0] in [
-                        "input",
-                        "output",
-                    ]:
-                        connect_equation = ast.Equation(left=left, right=right)
-                        node.equations.append(connect_equation)
-                    elif connector_variable.prefixes == ["flow"]:
-                        # TODO generic way to get a tuple representation of a component ref, including indices.
-                        left_key = (
-                            left_name,
-                            tuple(
-                                i.value if isinstance(i, ast.Primary) else str(i)
-                                for index_array in left.indices
-                                for i in index_array
-                                if i is not None
-                            ),
-                            getattr(equation, "_left_inner", False),
-                        )
-                        right_key = (
-                            right_name,
-                            tuple(
-                                i.value if isinstance(i, ast.Primary) else str(i)
-                                for index_array in right.indices
-                                for i in index_array
-                                if i is not None
-                            ),
-                            getattr(equation, "_right_inner", False),
-                        )
-
-                        left_connected_variables = flow_connections.get(left_key, OrderedDict())
-                        right_connected_variables = flow_connections.get(right_key, OrderedDict())
-
-                        left_connected_variables.update(right_connected_variables)
-                        connected_variables = left_connected_variables
-                        connected_variables[left_key] = (
-                            left,
-                            getattr(equation, "_left_inner", False),
-                        )
-                        connected_variables[right_key] = (
-                            right,
-                            getattr(equation, "_right_inner", False),
-                        )
-
-                        for connected_variable in connected_variables:
-                            flow_connections[connected_variable] = connected_variables
-
-                        # TODO When dealing with an array of connectors, we can lose
-                        # disconnected flow variables in this way.  We don't initialize
-                        # all components of vectors to zero in 'flow_connections' as we
-                        # do not always know the length of vectors a priori.
-                        disconnected_flow_variables.pop(left_name, None)
-                        disconnected_flow_variables.pop(right_name, None)
-                    elif connector_variable.prefixes[0] in ["constant", "parameter"]:
-                        # Skip constants and parameters in connectors.
-                        pass
-                    else:
-                        raise Exception(
-                            "Unsupported connector variable prefixes {}".format(
-                                connector_variable.prefixes
-                            )
-                        )
-        else:
-            node.equations.append(equation)
-
-    processed = []  # OrderedDict is not hashable, so we cannot use sets.
-    for connected_variables in flow_connections.values():
-        if connected_variables not in processed:
-            operand_specs = list(connected_variables.values())
-            if np.all([not op_spec[1] for op_spec in operand_specs]):
-                # All outer variables. Don't include unnecessary minus expressions.
-                operands = [op_spec[0] for op_spec in operand_specs]
-            else:
-                operands = [
-                    (
-                        op_spec[0]
-                        if op_spec[1]
-                        else ast.Expression(operator="-", operands=[op_spec[0]])
-                    )
-                    for op_spec in operand_specs
-                ]
-            expr = operands[-1]
-            for op in reversed(operands[:-1]):
-                expr = ast.Expression(operator="+", operands=[op, expr])
-            connect_equation = ast.Equation(left=expr, right=ast.Primary(value=0))
-            node.equations.append(connect_equation)
-            processed.append(connected_variables)
-
-    # disconnected flow variables default to 0
-    for sym in disconnected_flow_variables.values():
-        connect_equation = ast.Equation(left=sym, right=ast.Primary(value=0))
-        node.equations.append(connect_equation)
-
-    # strip connector symbols
-    for i, sym in list(node.symbols.items()):
-        if getattr(sym, "_connector_type", None) is not None:
-            del node.symbols[i]
 
 
 def add_variable_value_statements(node: ast.Class) -> None:
