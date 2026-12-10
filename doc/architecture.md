@@ -718,6 +718,8 @@ copies.
   The enclosing iterator can be used as a value in the body
 - `discrete` (and other unsupported) connector-variable prefixes raise
   `NotImplementedError` during connect expansion rather than being flattened
+- Expandable connectors are not augmented (MLS 9.1.3): a connect to an undeclared member
+  raises `NotImplementedError`
 - Imports are effectively re-exported: composite-name lookup searches the target
   class's imports, which MLS 13.2.1.1 forbids - defer to a planned imports rewrite
 - Circular extends and self-referential component types are unguarded and raise

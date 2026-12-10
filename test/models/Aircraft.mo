@@ -1,9 +1,13 @@
+connector RealInput = input Real;
+connector RealOutput = output Real;
+
 model RigidBody "the rigid body"
     parameter Real g=9.81; //gravitational acc.
     parameter Real c=0.90; //elasticity constant.
     parameter Real m=1.0; //mass
     input Real f_x;
-    output Real x, v_x, a_x;
+    output Real x, v_x;
+    RealOutput a_x;
 equation
     f_x = 1.0;
     der(x) = v_x;
@@ -13,7 +17,7 @@ end RigidBody;
 
 model Accelerometer "an accelerometer"
     Bias b_x;
-    input Real a_x "true acceleration";
+    RealInput a_x "true acceleration";
     output Real ma_x "measured acceleration";
 equation
     connect(b_x.u, a_x);
@@ -29,7 +33,7 @@ end Aircraft;
 
 model Bias "bias model"
     parameter Real b = 0.0;
-    input Real u;
+    RealInput u;
     output Real y;
 equation
     y = u + b;

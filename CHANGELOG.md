@@ -16,6 +16,10 @@ A tag with no section here fails before anything is published. A `.devN` or
 or `0.12.0rc1` needs a `## 0.12.0` heading.
 -->
 
+## NEXT RELEASE
+
+Connect references are now checked as MLS sections 9.1 and 9.3 require. This breaks models that 0.12 accepted: connecting a component that is not a connector, such as a plain `input Real u`, now raises `ModelicaSemanticError`. Declare it with a connector type instead, such as `connector RealInput = input Real`. A connect reference to an unknown name now raises `NameLookupError` instead of `KeyError`, and a connect to an undeclared member of an expandable connector raises `NotImplementedError`.
+
 ## 0.12.0
 
 Pymoca now contains a complete rewrite of flattening based on the Modelica Language Specification v3.5, tested against 645 example models in Modelica Standard Library 4.0.x. 577 of them (about 90%) flatten without error. Every remaining failure is one of two unimplemented features, `ExternalObject` and stream connectors. Getting those models through the backends is separate work still in progress.

@@ -1409,6 +1409,30 @@ def test_connect_memberless_connectors_skipped():
     assert eqs == [("u1", "u2")]
 
 
+@pytest.mark.parametrize(
+    "connect", ["connect(s.y, bus.sig)", "connect(bus.sig, s.y)"], ids=["right", "left"]
+)
+def test_connect_undeclared_expandable_member_raises(connect):
+    """Connecting an undeclared member of an expandable connector is not supported (MLS 9.1.3)."""
+    with pytest.raises(NotImplementedError, match="undeclared member sig"):
+        _flatten_inline(
+            f"""
+        connector RealOutput = output Real;
+        expandable connector Bus
+        end Bus;
+        model Src
+            RealOutput y;
+        end Src;
+        model M
+            Bus bus;
+            Src s;
+        equation
+            {connect};
+        end M;""",
+            "M",
+        )
+
+
 def test_connect_unknown_component_raises():
     """A connect naming an unknown component raises."""
     with pytest.raises(tree.NameLookupError, match="s.z"):
@@ -1442,6 +1466,132 @@ def test_connect_ref_member_of_builtin_component_raises():
             RealOutput u;
         equation
             connect(s.y.z, u);
+        end M;""",
+            "M",
+        )
+
+
+_NESTED_CONNECT = """
+    connector Pin
+        Real v;
+        flow Real i;
+    end Pin;
+    connector Plug
+        Pin pin;
+    end Plug;
+    model Part
+        Pin p;
+        Plug plug;
+        Real y;
+    end Part;
+    model Sub
+        Part q;
+    end Sub;
+"""
+
+
+@pytest.mark.parametrize(
+    "connect, bad",
+    [
+        ("connect(p, s.q.p)", "q"),
+        ("connect(p.v, x)", "v"),
+        ("connect(x, a.y)", "x"),
+        ("connect(p, a.y)", "y"),
+    ],
+    ids=["component_of_component", "connector_element", "local_plain", "component_plain"],
+)
+def test_connect_ref_non_connector_raises(connect, bad):
+    """A connect ref naming a non-connector is rejected (MLS 9.3)."""
+    with pytest.raises(
+        tree.ModelicaSemanticError, match=rf"Connect ref .* in M names non-connector {bad}:"
+    ):
+        _flatten_inline(
+            _NESTED_CONNECT
+            + f"""
+        model M
+            Sub s;
+            Part a;
+            Pin p;
+            Real x;
+        equation
+            {connect};
+        end M;""",
+            "M",
+        )
+
+
+def test_connect_ref_declared_expandable_member():
+    """A declared non-connector member of an expandable connector can be connected."""
+    flat = _flatten_inline(
+        """
+    connector RealOutput = output Real;
+    expandable connector Bus
+        Real sig;
+    end Bus;
+    model Src
+        RealOutput y;
+    end Src;
+    model M
+        Bus bus;
+        Src s;
+    equation
+        connect(s.y, bus.sig);
+    end M;""",
+        "M",
+    )
+    eqs = {
+        f"{eq.left.name} = {eq.right.name}"
+        for eq in flat.equations
+        if isinstance(eq.left, ast.ComponentRef) and isinstance(eq.right, ast.ComponentRef)
+    }
+    assert "s.y = bus.sig" in eqs
+
+
+def test_connect_ref_nested_connector_of_component():
+    """A connector nested in a connector of a component can be connected."""
+    flat = _flatten_inline(
+        _NESTED_CONNECT
+        + """
+    model M
+        Part a;
+        Pin p;
+    equation
+        connect(p, a.plug.pin);
+    end M;""",
+        "M",
+    )
+    eqs = {
+        f"{eq.left.name} = {eq.right.name}"
+        for eq in flat.equations
+        if isinstance(eq.left, ast.ComponentRef) and isinstance(eq.right, ast.ComponentRef)
+    }
+    assert "p.v = a.plug.pin.v" in eqs
+
+
+@pytest.mark.parametrize(
+    "block, error, match",
+    [
+        (
+            "for i in 1:2 loop connect(x[i], y[i]); end for;",
+            tree.ModelicaSemanticError,
+            "names non-connector x",
+        ),
+        ("if b then connect(c, nosuch); end if;", tree.NameLookupError, "nosuch not found"),
+    ],
+    ids=["for_non_connector", "if_unknown"],
+)
+def test_connect_ref_checked_in_nested_connect(block, error, match):
+    """Connect refs inside for- and if-equations are checked like top-level ones."""
+    with pytest.raises(error, match=match):
+        _flatten_inline(
+            f"""
+        connector C = Real;
+        model M
+            parameter Boolean b = true;
+            Real x[2], y[2];
+            C c;
+        equation
+            {block}
         end M;""",
             "M",
         )

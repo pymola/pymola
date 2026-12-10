@@ -295,9 +295,17 @@ def test_class_comment():
     flat_tree = tree.flatten(library_tree, comp_ref)
     aircraft = flat_tree.classes["Aircraft"]
     assert aircraft.comment == "the aircraft"
-    assert aircraft.symbols["accel.a_x"].comment == "true acceleration"
     assert aircraft.symbols["accel.ma_x"].comment == "measured acceleration"
     assert aircraft.symbols["body.g"].comment == ""
+
+
+@pytest.mark.xfail(strict=True, reason="Description lost for non-builtin types (#393)")
+def test_connector_component_comment():
+    """Description of a connector-typed component is retained after flattening"""
+    library_tree = parse_model_files("Aircraft.mo")
+    flat_tree = tree.flatten(library_tree, ast.ComponentRef.from_string("Aircraft"))
+    aircraft = flat_tree.classes["Aircraft"]
+    assert aircraft.symbols["accel.a_x"].comment == "true acceleration"
 
 
 def test_syntax_error():

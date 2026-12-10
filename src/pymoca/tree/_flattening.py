@@ -860,35 +860,45 @@ def _find_local_or_inherited_symbol(instance: InstanceClass, name: str) -> Insta
     return None
 
 
-def _is_inner_connector(ref: ast.ComponentRef, instance: InstanceClass) -> bool:
-    """Determine if a connect ref is an inside connector per MLS 9.1.2.
-
-    A connector is inside if the first name in the ref resolves to a non-connector
-    component (i.e., the connector is a port of that component). If the first name
-    resolves to a connector of the current class, the ref is outside - including any
-    connector element of it reached by a deeper path.
+def _connect_ref_inside(ref: ast.ComponentRef, instance: InstanceClass) -> bool:
+    """Check that a connect ref names a connector of instance, True if inside (MLS 9.1.2).
 
     Raises:
-        NameLookupError: for an unknown name in ref
+        ModelicaSemanticError: for a ref not of a form allowed by MLS 9.1
+        NotImplementedError: for an undeclared member of an expandable connector (MLS 9.1.3)
+        NameLookupError: for any other unknown name
     """
-    first_sym = None
     scope = instance
     part = ref
+    inside = True
+    depth = 0
     while True:
         sym = _find_local_or_inherited_symbol(scope, part.name)
         if sym is None:
+            if scope.type == "expandableconnector":
+                raise NotImplementedError(
+                    f"Connect to undeclared member {part.name} of expandable connector"
+                    f" {scope.name} in connect ref {ref} is not supported"
+                )
             raise NameLookupError(f"Connect ref {ref} not found in {instance.full_name}")
-        first_sym = first_sym or sym
+        is_connector = isinstance(sym.type, InstanceClass) and sym.type.type in (
+            "connector",
+            "expandableconnector",
+        )
+        if depth == 0:
+            inside = not is_connector
+        if not (is_connector or scope.type == "expandableconnector" or (depth == 0 and part.child)):
+            raise ModelicaSemanticError(
+                f"Connect ref {ref} in {instance.full_name} names non-connector {part.name}:"
+                " only connectors of the class or of its components can be connected (MLS 9.3)"
+            )
         if not part.child:
-            break
+            return inside
         if not isinstance(sym.type, InstanceClass):
             raise NameLookupError(f"Connect ref {ref} not found in {instance.full_name}")
         scope = sym.type
         part = part.child[0]
-    return not (
-        isinstance(first_sym.type, InstanceClass)
-        and first_sym.type.type in ("connector", "expandableconnector")
-    )
+        depth += 1
 
 
 def _enter_for_indices(
@@ -922,6 +932,8 @@ def _resolve_equation_refs(
         _rewrite_operand_list(node.arguments, scope, ctx)
     elif isinstance(node, ast.ConnectClause):
         assert ctx.prefix is not None
+        node._left_inner = _connect_ref_inside(node.left, scope)
+        node._right_inner = _connect_ref_inside(node.right, scope)
         _collapse_to_flat_name(node.left, ctx.prefix)
         _collapse_to_flat_name(node.right, ctx.prefix)
     elif isinstance(node, ast.ForEquation):
@@ -987,17 +999,9 @@ def _collect_and_resolve_equations(
 
     for eq in equations:
         eq_copy = copy.deepcopy(eq)
-        if isinstance(eq_copy, ast.ConnectClause):
-            # Annotate inner/outer per MLS 9.2 (before flattening collapses children)
-            assert isinstance(eq, ast.ConnectClause)
-            eq_copy._left_inner = _is_inner_connector(cast(ast.ComponentRef, eq.left), instance)
-            eq_copy._right_inner = _is_inner_connector(cast(ast.ComponentRef, eq.right), instance)
-            # Manually flatten connect refs (connector names aren't in flat_class.symbols)
-            _collapse_to_flat_name(eq_copy.left, prefix)
-            _collapse_to_flat_name(eq_copy.right, prefix)
-        else:
+        if not isinstance(eq_copy, ast.ConnectClause):
             walker.walk(func_resolver, eq_copy)
-            _resolve_equation_refs(eq_copy, instance, ctx)
+        _resolve_equation_refs(eq_copy, instance, ctx)
         flat_class.equations.append(eq_copy)
 
     for eq in initial_equations:
