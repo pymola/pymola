@@ -999,8 +999,7 @@ def _collect_and_resolve_equations(
 
     for eq in equations:
         eq_copy = copy.deepcopy(eq)
-        if not isinstance(eq_copy, ast.ConnectClause):
-            walker.walk(func_resolver, eq_copy)
+        walker.walk(func_resolver, eq_copy)
         _resolve_equation_refs(eq_copy, instance, ctx)
         flat_class.equations.append(eq_copy)
 

@@ -2138,6 +2138,30 @@ def test_nested_connect_refs_get_instance_prefix():
     assert (connect.left.name, connect.right.name) == ("c.a", "c.b")
 
 
+def test_connect_subscript_function_call_registered():
+    """A user function called in a top-level connect subscript is registered as a flat function."""
+    flat = _flatten_inline(
+        """
+    package P
+        function f
+            input Integer i;
+            output Integer o;
+        algorithm
+            o := i;
+        end f;
+        connector C = Real;
+        model M
+            C c[2];
+            C d;
+        equation
+            connect(c[f(1)], d);
+        end M;
+    end P;""",
+        "P.M",
+    )
+    assert list(flat.functions) == ["P.f"]
+
+
 def test_function_call_arguments_resolved_to_flat_names():
     """Arguments of an equation-level function call inside a nested component
     resolve to the component's own members, like any other equation operand."""
